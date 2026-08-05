@@ -11680,11 +11680,14 @@ sam3_result sam3_track_frame(sam3_tracker& tracker, sam3_state& state,
     fprintf(stderr, "%s: frame %d (%zu active + %zu pending)\n",
             __func__, fi, tracker.masklets.size(), tracker.pending.size());
 
-    std::map<int, sam3_mask> pm, pending_pm;
+    std::map<int, sam3_mask> pm;
     std::map<int, sam3_prop_output> po;
     sam3_propagate_masklets(tracker, state, model, tracker.masklets, fi, pm, &po);
-    // Unlike sam3_propagate_frame, propagated pending masks are not kept in pm.
-    sam3_propagate_masklets(tracker, state, model, tracker.pending, fi, pending_pm, nullptr);
+    // Store propagated pending masks in pm as well, unlike sam3_propagate_frame,
+    // so they participate in sam3_match_detections on this frame (otherwise every
+    // PCS detection creates a fresh pending masklet and IDs churn every frame;
+    // after hotstart_delay they all become duplicate actives).
+    sam3_propagate_masklets(tracker, state, model, tracker.pending, fi, pm, nullptr);
     sam3_result nd;
     if (!tracker.params.text_prompt.empty()) {
         sam3_pcs_params pcs;
