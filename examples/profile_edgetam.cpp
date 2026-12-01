@@ -24,6 +24,23 @@
 #include <cstring>
 #include <string>
 
+// Name of the GPU backend compiled into this build.
+static const char * gpu_backend_name() {
+#if defined(GGML_USE_CUDA)
+    return "CUDA";
+#elif defined(GGML_USE_METAL)
+    return "Metal";
+#elif defined(GGML_USE_VULKAN)
+    return "Vulkan";
+#elif defined(GGML_USE_SYCL)
+    return "SYCL";
+#elif defined(GGML_USE_HIP)
+    return "HIP";
+#else
+    return "GPU";
+#endif
+}
+
 int main(int argc, char** argv) {
     std::string model_path = "models/edgetam_f16.ggml";
     std::string image_path = "data/test_image.jpg";
@@ -55,7 +72,7 @@ int main(int argc, char** argv) {
 
     fprintf(stderr, "Loading model: %s\n", model_path.c_str());
     fprintf(stderr, "Test image:    %s\n", image_path.c_str());
-    fprintf(stderr, "Backend:       %s\n", use_gpu ? "Metal (GPU)" : "CPU");
+    fprintf(stderr, "Backend:       %s\n", use_gpu ? gpu_backend_name() : "CPU");
     fprintf(stderr, "\n");
 
     // Load model
