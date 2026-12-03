@@ -6152,18 +6152,6 @@ bool sam3_encode_image(sam3_state& state,
         return false;
     }
 
-    // Free the previous frame's encode graph right after the new one has been
-    // reserved and computed, so only one encode graph buffer exists at a time
-    // (this saves one graph's worth of VRAM, ~315 MiB at encode_img_size=672).
-    if (state.galloc) {
-        ggml_gallocr_free(state.galloc);
-        state.galloc = nullptr;
-    }
-    if (state.ctx) {
-        ggml_free(state.ctx);
-        state.ctx = nullptr;
-    }
-
     SAM3_LOG(2, "%s: graph allocated, %d nodes\n", __func__, ggml_graph_n_nodes(graph));
 
     ggml_backend_tensor_set(inp, img_data.data(), 0, img_data.size() * sizeof(float));
@@ -6183,8 +6171,11 @@ bool sam3_encode_image(sam3_state& state,
 #endif
     }
 
-    // The previous frame's graph was already released above, before this
-    // graph's reserve/alloc, so only one encode graph buffer exists at a time.
+    // Free the previous frame's encode graph once this one has been computed
+    // and is about to replace it.
+    if (state.galloc) ggml_gallocr_free(state.galloc);
+    if (state.ctx) ggml_free(state.ctx);
+
     state.ctx = ctx0_ptr.release();
     state.galloc = galloc.release();
     state.backend = model.backend;
@@ -10112,14 +10103,10 @@ sam3_result sam3_segment_pcs(sam3_state& state,
     ** ── Post-processing: thresholding + NMS + mask resize ────────────
     */
     std::vector<sam3_detection> dets;
-    // Enforce a minimum detection threshold: accepting every query (e.g. a
-    // score_threshold of 0) floods the tracker with spurious instances that
-    // exhaust GPU memory. Real detections are well above 0.3.
-    const float eff_threshold = std::max(0.3f, params.score_threshold);
     for (int q = 0; q < NQ; ++q) {
         float class_prob = 1.0f / (1.0f + expf(-scores_data[q]));
         float score = class_prob * presence_prob;
-        if (score < eff_threshold) continue;
+        if (score < params.score_threshold) continue;
 
         sam3_detection det;
         float cx = boxes_data[0 + q * 4];
@@ -10143,8 +10130,8 @@ sam3_result sam3_segment_pcs(sam3_state& state,
         dets.push_back(std::move(det));
     }
 
-    SAM3_LOG(1, "%s: %zu detections above threshold %.2f (presence=%.3f, logit=%.3f)\n",
-             __func__, dets.size(), eff_threshold, presence_prob, presence_logit);
+    SAM3_LOG(2, "%s: %zu detections above threshold %.2f (presence=%.3f, logit=%.3f)\n",
+             __func__, dets.size(), params.score_threshold, presence_prob, presence_logit);
 
     auto keep = sam3_nms(dets, params.nms_threshold);
     for (int i = 0; i < (int)keep.size(); ++i) {
@@ -11350,22 +11337,6 @@ static void sam3_update_tracker(sam3_tracker& tracker, int frame_idx) {
         } else
             ++it;
     }
-
-    // Bound the number of pending (pre-confirmation) instances. Every pending
-    // instance owns GPU memory-bank buffers, so an unbounded PCS (e.g. many
-    // spurious detections per frame) would exhaust VRAM during the hotstart
-    // window. Drop the lowest-scoring pending instances once the cap is hit.
-    const size_t kMaxPending = 12;
-    if (tracker.pending.size() > kMaxPending) {
-        std::sort(tracker.pending.begin(), tracker.pending.end(),
-                  [](const sam3_masklet& a, const sam3_masklet& b) {
-                      return a.last_score > b.last_score;
-                  });
-        while (tracker.pending.size() > kMaxPending) {
-            sam3_drop_instance(tracker, tracker.pending.back().instance_id);
-            tracker.pending.pop_back();
-        }
-    }
 }
 
 static bool sam3_encode_memory(
@@ -11734,14 +11705,11 @@ sam3_result sam3_track_frame_encoded(sam3_tracker& tracker, sam3_state& state,
     fprintf(stderr, "%s: frame %d (%zu active + %zu pending)\n",
             __func__, fi, tracker.masklets.size(), tracker.pending.size());
 
-    std::map<int, sam3_mask> pm;
+    std::map<int, sam3_mask> pm, pending_pm;
     std::map<int, sam3_prop_output> po;
     sam3_propagate_masklets(tracker, state, model, tracker.masklets, fi, pm, &po);
-    // Store propagated pending masks in pm as well, unlike sam3_propagate_frame,
-    // so they participate in sam3_match_detections on this frame (otherwise every
-    // PCS detection creates a fresh pending masklet and IDs churn every frame;
-    // after hotstart_delay they all become duplicate actives).
-    sam3_propagate_masklets(tracker, state, model, tracker.pending, fi, pm, nullptr);
+    // Unlike sam3_propagate_frame, propagated pending masks are not kept in pm.
+    sam3_propagate_masklets(tracker, state, model, tracker.pending, fi, pending_pm, nullptr);
     sam3_result nd;
     if (!tracker.params.text_prompt.empty()) {
         sam3_pcs_params pcs;
