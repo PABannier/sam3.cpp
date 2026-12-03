@@ -8703,55 +8703,15 @@ static struct ggml_tensor* sam3_dot_product_scoring(
         // Mask: text_valid_mask is [T, 1, B] — broadcast multiply zeros out padding
         tp = ggml_mul(ctx, tp, text_valid_mask);  // [T, D, B] with padding zeroed
 
-        // Mean pooling without ggml_pool_1d (not supported on CUDA)
-        // Reshape to [D, T*B] then use mul_mat with ones vector to sum over T
-        // Then divide by T to get mean
-        auto* tp_flat = ggml_reshape_2d(ctx, tp, D, T * B);  // [D, T*B]
-
-        // Create a ones vector [T*B, 1] and multiply to sum over second dim
-        // Actually simpler: use ggml_sum_rows which sums over rows
-        // But we need to average. Let's use a scale factor instead.
-        // Reshape back and use ggml_mean if available, or manual approach
-
-        // Manual mean: reshape to [D*B, T], sum each row, divide by T
-        auto* reshaped = ggml_reshape_3d(ctx, tp, T, D, B);  // [T, D, B]
-        reshaped = ggml_cont(ctx, ggml_permute(ctx, reshaped, 1, 0, 2, 3));  // [D, T, B]
-
-        // Sum over dimension 1 (T) then divide: create [D, 1, B]
-        // Use sum_rows which sums dim1, but result needs proper shape
-        // Actually use ggml_view to extract each position and sum manually
-        // Simpler: average by scaling after summing
-        struct ggml_tensor* text_pooled_temp = nullptr;
-        for (int t = 0; t < (int)T; ++t) {
-            auto* slice = ggml_view_3d(ctx, reshaped, D, 1, B,
-                                       reshaped->nb[1], reshaped->nb[2],
-                                       t * reshaped->nb[1]);
-            if (text_pooled_temp == nullptr) {
-                text_pooled_temp = ggml_cont(ctx, slice);
-            } else {
-                text_pooled_temp = ggml_add(ctx, text_pooled_temp, slice);
-            }
-        }
-        text_pooled_temp = ggml_scale(ctx, text_pooled_temp, 1.0f / (float)T);
-        text_pooled = text_pooled_temp;  // [D, 1, B]
+        // AVG over T gives sum(valid)/T; the caller scales the mask by
+        // T/n_valid, so the result is sum(valid)/n_valid. ✓
+        auto* pooled_t = ggml_pool_1d(ctx, tp, GGML_OP_POOL_AVG, (int)T, (int)T, 0);
+        text_pooled = ggml_cont(ctx, ggml_permute(ctx, pooled_t, 1, 0, 2, 3));  // [D, 1, B]
     } else {
-        // All tokens valid — simple mean using same approach
-        auto* tp = ggml_cont(ctx, ggml_permute(ctx, text_mlp, 1, 0, 2, 3));  // [T, D, B]
-        auto* reshaped = ggml_cont(ctx, ggml_permute(ctx, tp, 1, 0, 2, 3));  // [D, T, B]
-
-        struct ggml_tensor* text_pooled_temp = nullptr;
-        for (int t = 0; t < (int)T; ++t) {
-            auto* slice = ggml_view_3d(ctx, reshaped, D, 1, B,
-                                       reshaped->nb[1], reshaped->nb[2],
-                                       t * reshaped->nb[1]);
-            if (text_pooled_temp == nullptr) {
-                text_pooled_temp = ggml_cont(ctx, slice);
-            } else {
-                text_pooled_temp = ggml_add(ctx, text_pooled_temp, slice);
-            }
-        }
-        text_pooled_temp = ggml_scale(ctx, text_pooled_temp, 1.0f / (float)T);
-        text_pooled = text_pooled_temp;  // [D, 1, B]
+        // All tokens valid — simple mean
+        auto* tp = ggml_cont(ctx, ggml_permute(ctx, text_mlp, 1, 0, 2, 3));
+        auto* pooled_t = ggml_pool_1d(ctx, tp, GGML_OP_POOL_AVG, (int)T, (int)T, 0);
+        text_pooled = ggml_cont(ctx, ggml_permute(ctx, pooled_t, 1, 0, 2, 3));
     }
     ggml_set_name(text_pooled, "scoring_pooled");
 
