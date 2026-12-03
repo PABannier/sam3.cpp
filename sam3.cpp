@@ -3753,10 +3753,16 @@ static struct ggml_tensor* sam3_flash_attn_with_fallback(
     float scale,
     int64_t HD,                 // head dimension
     int64_t n_heads) {
-    // Check if flash attention is supported for this configuration
-    const bool use_flash_attn = (HD == 32 || HD == 40 || HD == 64 || HD == 72 || HD == 80 ||
-                                  HD == 96 || HD == 112 || HD == 128 || HD == 192 ||
-                                  HD == 256 || HD == 320 || HD == 512 || HD == 576);
+    // Fused flash attention is used unless the head dimension is not handled by
+    // the CUDA kernels: the whitelist below is CUDA's, and applying it on every
+    // backend sent e.g. head dim 48/56 through the manual SDPA path even though
+    // Metal supports them and the CPU implementation is generic.
+    bool use_flash_attn = true;
+#ifdef GGML_USE_CUDA
+    use_flash_attn = (HD == 32 || HD == 40 || HD == 64 || HD == 72 || HD == 80 ||
+                      HD == 96 || HD == 112 || HD == 128 || HD == 192 ||
+                      HD == 256 || HD == 320 || HD == 512 || HD == 576);
+#endif
 
     if (use_flash_attn) {
         // Backend flash attention kernels require a contiguous F16 mask shared across
