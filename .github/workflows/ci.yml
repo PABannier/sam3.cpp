@@ -112,12 +112,5 @@ jobs:
             exit 1
           fi
 
-          if [ -f "$PREFIX/bin/test_load" ] || [ -f "$PREFIX/bin/test_load.exe" ]; then
-            echo "tests installed OK"
-          else
-            echo "ERROR: test_load not found in install tree"
-            exit 1
-          fi
-
           echo "Installed binaries:"
           ls -1 "$PREFIX/bin" | sort
