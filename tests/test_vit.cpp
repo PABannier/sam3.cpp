@@ -1,5 +1,6 @@
 #include "sam3.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstdio>

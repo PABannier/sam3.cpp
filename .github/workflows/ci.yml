@@ -25,7 +25,7 @@ jobs:
 
           - name: Linux (GCC)
             os: ubuntu-latest
-            cmake_args: "-DGGML_METAL=OFF -DSAM3_METAL=OFF"
+            cmake_args: "-DGGML_METAL=OFF -DSAM3_METAL=OFF -DSAM3_BUILD_TESTS=ON"
             build_args: ""
 
           - name: Windows (MSVC)
