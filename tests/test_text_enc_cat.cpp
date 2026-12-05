@@ -4,6 +4,7 @@
  */
 #include "sam3.h"
 #include "test_utils.h"
+#include <algorithm>
 #include <cstdio>
 #include <string>
 #include <vector>

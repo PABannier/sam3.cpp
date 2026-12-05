@@ -7,6 +7,7 @@
 #include "ggml-metal.h"
 #endif
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>

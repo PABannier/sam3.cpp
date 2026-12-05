@@ -3,6 +3,7 @@
  * Usage: test_video_text <model.ggml> <video.mp4> [prompt] [n_frames]
  */
 #include "sam3.h"
+#include <algorithm>
 #include <cstdio>
 #include <string>
 

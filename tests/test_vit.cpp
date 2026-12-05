@@ -3,6 +3,7 @@
 #include "sam3.h"
 #include "test_fs.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstdio>

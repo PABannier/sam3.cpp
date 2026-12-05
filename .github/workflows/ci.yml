@@ -24,8 +24,8 @@ jobs:
             cmake_args: "-DCMAKE_PREFIX_PATH=/opt/homebrew -DSAM3_BUILD_TESTS=ON"
             build_args: ""
 
-          - name: Ubuntu 24.04 (GCC)
-            os: ubuntu-24.04
+          - name: Linux (GCC)
+            os: ubuntu-latest
             key: ubuntu
             cmake_args: "-DGGML_METAL=OFF -DSAM3_METAL=OFF -DSAM3_BUILD_TESTS=ON"
             build_args: ""
