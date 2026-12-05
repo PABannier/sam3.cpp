@@ -959,7 +959,6 @@ struct sam3_masklet {
 // after ~1365 masklet-frames, see #36.)
 struct sam3_memory_slot {
     std::vector<float>  spatial_feats;          // [64 * N], N = H*H or perceiver latents
-    std::vector<float>  spatial_pe;             // same shape as spatial_feats
     int                 frame_index    = -1;
     bool                is_cond_frame  = false;
 };
@@ -5672,8 +5671,7 @@ static bool edgetam_perceiver_forward(
         const std::vector<float>& mem_features,  // [64 * H * W]
         const std::vector<float>& mem_pos,        // [64 * H * W]
         int H, int W,
-        std::vector<float>& out_latents,          // output: [512 * 64]
-        std::vector<float>& out_pos) {            // output: [512 * 64]
+        std::vector<float>& out_latents) {        // output: [512 * 64]
     auto t_start = std::chrono::high_resolution_clock::now();
 
     const auto& perc = model.perceiver;
@@ -5868,7 +5866,6 @@ static bool edgetam_perceiver_forward(
 
     const int N_total = N_1d + N_2d;  // 512
     out_latents.resize(N_total * D);
-    out_pos.resize(N_total * D);
 
     // 1D latents: first 256 tokens
     memcpy(out_latents.data(), result_1d.data(), D * N_1d * sizeof(float));
@@ -5882,24 +5879,6 @@ static bool edgetam_perceiver_forward(
     // is identical. So we can just copy directly.
     memcpy(out_latents.data() + D * N_1d, result_2d.data(),
            D * N_2d * sizeof(float));
-
-    // ── Position encodings ──────────────────────────────────────────────
-    // 1D path: pos is all zeros (no spatial meaning for global tokens)
-    memset(out_pos.data(), 0, D * N_1d * sizeof(float));
-
-    // 2D path: sinusoidal PE for a 16×16 grid with dim=64
-    // sam3_sinusoidal_pe_2d produces [D, W, H] layout = [64, 16, 16] = [64 * 256]
-    auto pe_2d = sam3_sinusoidal_pe_2d(nw, nw, D);
-    // The PE is in [D, nw_w, nw_h] spatial layout. The 2D latents are indexed
-    // by window (wh, ww) in row-major order. The PE spatial index is
-    // (w + h * nw_w) matching our window index (wh * nw_w + ww) only if
-    // we interpret h=wh, w=ww. sam3_sinusoidal_pe_2d stores as:
-    //   pe[c + x * D + y * D * W]  where x=col, y=row
-    // Window index = wh * nw_w + ww, so we need pe at (y=wh, x=ww):
-    //   pe[c + ww * D + wh * D * nw_w]
-    // Flat token index = wh * nw_w + ww, so dst offset = (wh*nw_w + ww) * D.
-    // We can just copy the PE directly since the spatial ordering matches.
-    memcpy(out_pos.data() + D * N_1d, pe_2d.data(), D * N_2d * sizeof(float));
 
     auto t_end = std::chrono::high_resolution_clock::now();
     auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(t_end - t_start).count();
@@ -10998,24 +10977,23 @@ static sam3_prop_output sam3_propagate_single(
     int n_sel = (int)sel.size();
     std::vector<std::vector<float>> slot_feats(n_sel), slot_pes(n_sel);
     std::vector<int> spatial_tpos(n_sel, 1);  // default t_pos=1 for non-cond
+    // The spatial PE is the same for every slot: sinusoidal over the feature
+    // grid, or (perceiver) zeros for the 1D latents + a 16x16 sinusoidal grid
+    // for the 2D latents. Build it once instead of storing a copy per slot.
+    sam3_ensure_tracker_pe_caches(tracker, hp, H);
+    std::vector<float> slot_pe;
+    if (use_perceiver) {
+        const int N_1d = hp.perceiver_n_latents_1d;
+        const int N_2d = hp.perceiver_n_latents_2d;
+        slot_pe.assign(MD * N_per_slot, 0.0f);
+        auto pe_2d = sam3_sinusoidal_pe_2d(16, 16, MD);
+        memcpy(slot_pe.data() + MD * N_1d, pe_2d.data(), MD * N_2d * sizeof(float));
+    } else {
+        slot_pe = tracker.cached_sinpe_64;
+    }
     for (int s = 0; s < n_sel; ++s) {
         slot_feats[s] = mem_bank[sel[s]].spatial_feats;
-        slot_pes[s].resize(MD * N_per_slot);
-        if (!mem_bank[sel[s]].spatial_pe.empty()) {
-            slot_pes[s] = mem_bank[sel[s]].spatial_pe;
-        } else {
-            sam3_ensure_tracker_pe_caches(tracker, hp, H);
-            if (use_perceiver) {
-                // For perceiver: zeros for 1D tokens, sinusoidal for 2D tokens
-                const int N_1d = hp.perceiver_n_latents_1d;
-                const int N_2d = hp.perceiver_n_latents_2d;
-                memset(slot_pes[s].data(), 0, MD * N_1d * sizeof(float));
-                auto pe_2d = sam3_sinusoidal_pe_2d(16, 16, MD);
-                memcpy(slot_pes[s].data() + MD * N_1d, pe_2d.data(), MD * N_2d * sizeof(float));
-            } else {
-                slot_pes[s] = tracker.cached_sinpe_64;
-            }
-        }
+        slot_pes[s] = slot_pe;
         spatial_tpos[s] = mem_bank[sel[s]].is_cond_frame ? 0 : (n_sel - s);
     }
 
@@ -11411,19 +11389,16 @@ static bool sam3_encode_memory(
         sam3_ensure_tracker_pe_caches(tracker, hp, H);
         const auto& mem_pos = tracker.cached_sinpe_64;
 
-        std::vector<float> perc_latents, perc_pos;
-        if (!edgetam_perceiver_forward(model, md, mem_pos, H, H,
-                                        perc_latents, perc_pos)) {
+        std::vector<float> perc_latents;
+        if (!edgetam_perceiver_forward(model, md, mem_pos, H, H, perc_latents)) {
             fprintf(stderr, "%s: perceiver forward failed\n", __func__);
             return false;
         }
 
         // Store perceiver output: [MD=64, N_perc] (N_1d + N_2d latents)
         const int N_perc = hp.perceiver_n_latents_1d + hp.perceiver_n_latents_2d;
-        // Perceiver PE: [MD=64, 512] (first 256 zeros, last 256 sinusoidal)
         sam3_memory_slot slot;
         slot.spatial_feats = std::move(perc_latents);
-        slot.spatial_pe = std::move(perc_pos);
         slot.frame_index = frame_idx;
         slot.is_cond_frame = is_cond;
         auto& bk = tracker.mem_banks[inst_id];
@@ -11443,10 +11418,8 @@ static bool sam3_encode_memory(
 
     // ── Standard path (SAM2/SAM3): store raw [MD, H, H] features ────────
     // Store spatial features
-    sam3_ensure_tracker_pe_caches(tracker, hp, H);
     sam3_memory_slot slot;
     slot.spatial_feats = std::move(md);
-    slot.spatial_pe = tracker.cached_sinpe_64;  // sinusoidal spatial PE
     slot.frame_index = frame_idx;
     slot.is_cond_frame = is_cond;
     auto& bk = tracker.mem_banks[inst_id];
