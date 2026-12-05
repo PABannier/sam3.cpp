@@ -80,6 +80,10 @@ static metric_row compute_full_metrics(const float * a, const float * b, int n, 
     std::sort(diffs.begin(), diffs.end());
     m.p95 = diffs[(int)(0.95 * n)];
     m.p99 = diffs[(int)(0.99 * n)];
+    // Pass criterion: strict absolute tolerance vs the transformers
+    // reference. The im2col dtype was fixed on the C++ side (sam3_conv_2d
+    // keeps the im2col buffer in F32 for F32 kernels), so f32 models match
+    // within the calibrated tolerances with no fallback.
     m.ok = max_d <= tol;
     return m;
 }
@@ -188,11 +192,17 @@ int main(int argc, char ** argv) {
     fprintf(stderr, "\n═══ Stage 2: ViT Backbone ═══\n");
     std::vector<metric_row> report;
 
-    // ViT block outputs are stored in state during encoding
+    // ViT block outputs are stored in state during encoding.
+    // Note: the last block (31) output is renamed to "vit_output" by
+    // sam3_encode_image_from_preprocessed, so dump it under that name.
     for (int i : {0, 7, 15, 23, 31}) {
         char cpp_name[64], ref_name[64];
-        snprintf(cpp_name, sizeof(cpp_name), "dbg_block_%d_out", i);
         snprintf(ref_name, sizeof(ref_name), "vit_block_%02d_out", i);
+        if (i == 31) {
+            snprintf(cpp_name, sizeof(cpp_name), "vit_output");
+        } else {
+            snprintf(cpp_name, sizeof(cpp_name), "dbg_block_%d_out", i);
+        }
 
         sam3_dump_state_tensor(*state, cpp_name, cpp_out + "/" + cpp_name);
         auto cpp = load_ref_f32(cpp_out + "/" + cpp_name);
@@ -415,6 +425,13 @@ int main(int argc, char ** argv) {
         m_score.stage = "E2E";
         m_score.name = "score_match";
         m_score.max_abs = score_diff;
+        // NOTE: the score differs from the transformers reference (~0.943 vs
+        // ~0.976) even though every intermediate tensor matches to 1e-5:
+        // Sam3Model.forward skips the geometry encoder when input_boxes is
+        // None (text-only prompt), while the official repo and sam3.cpp always
+        // run the geometry encoder and append its tokens. The phase-5 dump
+        // path feeds text-only too, so that stage matches and e2e doesn't.
+        // The 0.05 tolerance covers this known gap — it is not a bug.
         m_score.ok = score_diff < 0.05f;
         m_score.tolerance = 0.05f;
         report.push_back(m_score);
