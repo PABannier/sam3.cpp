@@ -1,139 +1,143 @@
 # sam3-server
 
-HTTP-сервер в стиле llama-server для sam3.cpp (в стиле llama.cpp `llama-server`).
-Сборка: `cmake --build build --target sam3-server`. Зависимости: cpp-httplib и
-nlohmann/json (vendored single-header в `examples/sam3-server/`), ffmpeg/ffprobe
-для видео (декодирование кадров через `popen ffmpeg`).
+HTTP server in the style of llama-server for sam3.cpp (modeled after llama.cpp's
+`llama-server`). Build: `cmake --build build --target sam3-server`. Dependencies:
+cpp-httplib and nlohmann/json (vendored single-header files in
+`examples/sam3-server/`), ffmpeg/ffprobe for video (frame decoding via
+`popen ffmpeg`).
 
-## Запуск
+## Getting started
 
 ```bash
 ./build/examples/sam3-server -m sam3-f16 --models-dir models \
     --host 0.0.0.0 --port 8080 --threads 32 --gpu --slots 2
 ```
 
-| Флаг | Описание |
+| Flag | Description |
 |---|---|
-| `-m, --model NAME` | файл модели или имя в `--models-dir` (добавляется `.ggml`) |
-| `--models-dir DIR` | каталог моделей |
-| `--host HOST` | интерфейс (по умолчанию `127.0.0.1`) |
-| `--port PORT` | порт (по умолчанию `8080`) |
-| `-t, --threads N` | потоки CPU |
-| `--gpu` / `--nogpu` | использовать GPU (HIP/CUDA) |
-| `--gpu-device N` | индекс устройства |
-| `--encode-img-size N` | переопределить входное разрешение изображения |
-| `--slots N` | число параллельных слотов |
-| `--score-threshold F` | дефолтный score-порог детекции (по умолчанию `0.5`) |
-| `--nms-threshold F` | дефолтный IoU-порог NMS (по умолчанию `0.1`) |
-| `--mask-min-area N` | cleanup: удалять фрагменты маски ≤ N px (по умолчанию `64`, `0` = выкл) |
-| `--mask-fill-hole-area N` | cleanup: заполнять замкнутые дыры ≤ N px (по умолчанию `2048`, `0` = выкл) |
-| `--no-webui` | отключить веб-интерфейс |
+| `-m, --model NAME` | model file or a name in `--models-dir` (`.ggml` is appended) |
+| `--models-dir DIR` | models directory |
+| `--host HOST` | interface (default `127.0.0.1`) |
+| `--port PORT` | port (default `8080`) |
+| `-t, --threads N` | CPU threads |
+| `--gpu` / `--nogpu` | use the GPU (HIP/CUDA) |
+| `--gpu-device N` | device index |
+| `--encode-img-size N` | override the input image resolution |
+| `--slots N` | number of parallel slots |
+| `--score-threshold F` | default detection score threshold (default `0.5`) |
+| `--nms-threshold F` | default NMS IoU threshold (default `0.1`) |
+| `--mask-min-area N` | cleanup: remove mask fragments ≤ N px (default `64`, `0` = off) |
+| `--mask-fill-hole-area N` | cleanup: fill enclosed holes ≤ N px (default `2048`, `0` = off) |
+| `--no-webui` | disable the web UI |
 
-## Параметры детекции и трекинга
+## Detection and tracking parameters
 
-| Параметр | Дефолт | CLI | Тело запроса | Где действует | Смысл |
+| Parameter | Default | CLI | Request body | Applies to | Meaning |
 |---|---|---|---|---|---|
-| `score_threshold` | `0.5` | `--score-threshold` | `/detect`, `/video/track` | детекция PCS | минимальный score детекции DETR |
-| `nms_threshold` | `0.1` | `--nms-threshold` | `/detect`, `/video/track` | детекция PCS | IoU-порог подавления перекрывающихся боксов (NMS) |
-| `assoc_iou_threshold` | `0.1` | — | `/video/track` | видео-трекинг | IoU-порог ассоциации треков с детекциями |
-| `hotstart_delay` | `0` (в видео-эндпоинте) | — | `/video/track` | видео-трекинг | кадры до начала детекции |
-| `max_keep_alive` | `100` | — | `/video/track` | видео-трекинг | кадры жизни трека без детекции |
-| `recondition_every` | `16` | — | `/video/track` | видео-трекинг | периодичность рекондиционирования трека |
-| `fill_hole_area` | `16` | — | `/video/track` | видео-трекинг | минимальная площадь дырки в маске |
+| `score_threshold` | `0.5` | `--score-threshold` | `/detect`, `/video/track` | PCS detection | minimum DETR detection score |
+| `nms_threshold` | `0.1` | `--nms-threshold` | `/detect`, `/video/track` | PCS detection | IoU threshold for suppressing overlapping boxes (NMS) |
+| `assoc_iou_threshold` | `0.1` | — | `/video/track` | video tracking | IoU threshold for associating tracks with detections |
+| `hotstart_delay` | `0` (in the video endpoint) | — | `/video/track` | video tracking | frames before detection starts |
+| `max_keep_alive` | `100` | — | `/video/track` | video tracking | track lifetime in frames without a detection |
+| `recondition_every` | `16` | — | `/video/track` | video tracking | track reconditioning period |
+| `fill_hole_area` | `16` | — | `/video/track` | video tracking | minimum hole area in the mask |
 
-Приоритет для `/detect` и `/video/track`: значение из тела запроса, если оно
-есть, иначе серверный дефолт (CLI-флаг). У `sam3_pcs_params`/`sam3_video_params`
-и в веб-UI поля те же.
+Priority for `/detect` and `/video/track`: the value from the request body, if
+present, otherwise the server default (CLI flag). `sam3_pcs_params`/
+`sam3_video_params` and the web UI use the same fields.
 
-> **Урок кейса case4 (три человека вплотную):** при `nms_threshold=0.1`
-> (дефолт) боксы плотно стоящих объектов подавляют друг друга — модель
-> детектит только крайних, средняя (score 0.92) теряется. Для сцен с
-> перекрывающимися боксами задавайте `nms_threshold ≥ 0.5` в запросе,
-> CLI-флаге или поле «nms» веб-UI.
+> **Lesson from case4 (three people standing close together):** with
+> `nms_threshold=0.1` (the default) the boxes of densely packed objects
+> suppress each other — the model only detects the outer ones and the middle
+> person (score 0.92) is lost. For scenes with overlapping boxes, set
+> `nms_threshold ≥ 0.5` in the request, the CLI flag, or the "nms" field of
+> the web UI.
 
-## Эндпоинты
+## Endpoints
 
-### Общие
-- `GET /health` — статус: `{status, model, visual_only, backend, slots, slots_busy}`.
-- `GET /models` — список `*.ggml` в `--models-dir` (через `ls`).
-- `POST /model/load` — переключение модели на лету: `{"model": "sam3-f16"}` (имя из
-  `--models-dir` без `.ggml` или путь). Ждёт освобождения всех слотов, грузит модель,
-  пересоздаёт стейты слотов и очищает сессии трекинга. Ответ:
-  `{model, visual_only, backend}`; при ошибке старый модель остаётся активной.
-- `GET /` — веб-интерфейс (canvas: точки/бокс, оверлей масок, видео-плеер).
+### General
+- `GET /health` — status: `{status, model, visual_only, backend, slots, slots_busy}`.
+- `GET /models` — list of `*.ggml` files in `--models-dir` (via `ls`).
+- `POST /model/load` — hot-swap the model: `{"model": "sam3-f16"}` (a name from
+  `--models-dir` without `.ggml`, or a path). Waits for all slots to become free,
+  loads the model, recreates slot states and clears tracking sessions. Response:
+  `{model, visual_only, backend}`; on error the previous model stays active.
+- `GET /` — web UI (canvas: points/box, mask overlay, video player).
 
-### Изображения
-- `POST /segment` — PVS-сегментация. Тело: `{image_path | image_base64, points:[{x,y,label:1|-1}], box:{x0,y0,x1,y1}, multimask}`.
-  Ответ: `{masks:[{width,height,iou_score,obj_score,instance_id,mask_base64}], time_ms}`.
-- `POST /detect` — PCS-детекция (только SAM3, не SAM2/visual-only). Тело:
+### Images
+- `POST /segment` — PVS segmentation. Body: `{image_path | image_base64, points:[{x,y,label:1|-1}], box:{x0,y0,x1,y1}, multimask}`.
+  Response: `{masks:[{width,height,iou_score,obj_score,instance_id,mask_base64}], time_ms}`.
+- `POST /detect` — PCS detection (SAM3 only, not SAM2/visual-only). Body:
   `{image_path | image_base64, text_prompt, exemplars:[{box:{x0,y0,x1,y1}, label:"pos"|"neg"}], score_threshold, nms_threshold}`.
-  Ответ: `{detections:[{box,score,iou_score,instance_id,mask}], time_ms}`.
+  Response: `{detections:[{box,score,iou_score,instance_id,mask}], time_ms}`.
 
-### Очистка масок (cleanup)
-`/detect` и `/segment` поддерживают opt-in постобработку бинарных масок:
-`"cleanup": true` в теле запроса. Выполняется после инференса, в ответе маски уже
-очищены:
-- удаляются фрагменты переднего плана с площадью ≤ `min_area` (спёклы/оторванные точки);
-- заполняются замкнутые дыры с площадью ≤ `fill_hole_area` (BFS; дыры, касающиеся
-  края изображения, не трогаются).
+### Mask cleanup
+`/detect` and `/segment` support opt-in post-processing of the binary masks:
+`"cleanup": true` in the request body. It runs after inference; the response
+already contains the cleaned masks:
+- foreground fragments with area ≤ `min_area` are removed (speckles/detached points);
+- enclosed holes with area ≤ `fill_hole_area` are filled (BFS; holes touching the
+  image border are left alone).
 
-Пороги: `"min_area"`/`"fill_hole_area"` в теле (приоритет) → CLI-дефолты
-`--mask-min-area` (64) / `--mask-fill-hole-area` (2048); `0` отключает стадию.
-В веб-UI — чекбокс «cleanup mask» (пороги берутся с сервера).
+Thresholds: `"min_area"`/`"fill_hole_area"` in the body (priority) → CLI defaults
+`--mask-min-area` (64) / `--mask-fill-hole-area` (2048); `0` disables the stage.
+The web UI has a "cleanup mask" checkbox (thresholds come from the server).
 
-Пример: `{"image_path": "frame.png", "text_prompt": "woman", "cleanup": true,
-"min_area": 64, "fill_hole_area": 2048}`. Слишком большой `min_area` может
-удалить настоящие части объекта (например, отдельно стоящий человек — фрагмент
-в тысячи px), а `fill_hole_area` — заполнить осмысленные отверстия; подбирайте
-пороги под сцену.
+Example: `{"image_path": "frame.png", "text_prompt": "woman", "cleanup": true,
+"min_area": 64, "fill_hole_area": 2048}`. A too-large `min_area` can remove real
+parts of an object (e.g. a person standing alone — a fragment of thousands of
+pixels), and `fill_hole_area` can fill meaningful holes; tune the thresholds for
+the scene.
 
-### Трекинг (по кадрам-изображениям)
-- `POST /track/new` — создать сессию, `{session_id}`.
+### Tracking (frame-by-frame images)
+- `POST /track/new` — create a session, `{session_id}`.
 - `POST /track/instances` — `{session_id, image_path|image_base64, points, box, multimask}` → `{instance_id}`.
 - `POST /track/frame` — `{session_id, image_path|image_base64}` → `{frame_index, detections}`.
 - `POST /track/reset` — `{session_id}`.
 
-### Видео
-- `POST /video/upload` — multipart поле `file` → `{video_id, width, height, n_frames, fps}`.
-- `POST /video/open` — `{url}`: http(s) (скачивается в `/tmp/sam3-server-videos/`),
-  путь к локальному файлу, либо `rtsp://`/`rtmp://`/`udp://` (ffmpeg читает поток напрямую).
-  Ответ: `{video_id, width, height, n_frames, fps, live}` (`live=true` у потоков).
-- `GET /video/info?video_id=` — метаданные.
-- `GET /video/frame?video_id=&frame=N` — кадр как PNG.
-- `POST /video/track` — трек по всему видео: `{video_id, points, box, text_prompt, max_frames}`
-  или мульти-инстанс: `{video_id, instances: [{points, box}, ...], text_prompt?, max_frames}` —
-  каждый элемент `instances` становится отдельным трекинг-инстансом (своя маска и
-  instance_id на кадре); `text_prompt` (SAM3) дополнительно включает PCS-детекцию
-  на каждом кадре с автоассоциацией новых объектов по `assoc_iou_threshold`.
-  Ответ: `{video_id, frames: [{index, detections: [{box, score, iou_score,
-  instance_id, mask}]}], time_ms}`; прогресс кадров — в stderr-логе сервера.
-  Ответ: `{video_id, frames:[{index, detections}], time_ms}`.
-  Для живых потоков `max_frames` обязателен (индексация кадров по порядку чтения).
+### Video
+- `POST /video/upload` — multipart field `file` → `{video_id, width, height, n_frames, fps}`.
+- `POST /video/open` — `{url}`: http(s) (downloaded to `/tmp/sam3-server-videos/`),
+  a local file path, or `rtsp://`/`rtmp://`/`udp://` (ffmpeg reads the stream
+  directly). Response: `{video_id, width, height, n_frames, fps, live}`
+  (`live=true` for streams).
+- `GET /video/info?video_id=` — metadata.
+- `GET /video/frame?video_id=&frame=N` — the frame as PNG.
+- `POST /video/track` — track across the whole video: `{video_id, points, box, text_prompt, max_frames}`
+  or multi-instance: `{video_id, instances: [{points, box}, ...], text_prompt?, max_frames}` —
+  each element of `instances` becomes a separate tracking instance (its own mask
+  and instance_id per frame); `text_prompt` (SAM3) additionally enables PCS
+  detection on every frame with automatic association of new objects by
+  `assoc_iou_threshold`. Response: `{video_id, frames: [{index, detections:
+  [{box, score, iou_score, instance_id, mask}]}], time_ms}`; frame progress goes
+  to the server's stderr log.
+  Response: `{video_id, frames:[{index, detections}], time_ms}`.
+  For live streams `max_frames` is required (frames are indexed in read order).
 
-`mask_base64` — base64 **сырых** байтов бинарной маски (0/255) размером
-`width*height`, маска в разрешении исходного изображения.
+`mask_base64` — base64 of the **raw** bytes of the binary mask (0/255), size
+`width*height`, mask at the original image resolution.
 
-## Примеры
+## Examples
 
 ```bash
 # health
 curl http://127.0.0.1:8080/health
 
-# сегментация по файлу
+# segmentation from a file
 curl -s -X POST http://127.0.0.1:8080/segment -H 'Content-Type: application/json' \
   -d '{"image_path":"/path/frame.png","points":[{"x":315,"y":250}]}'
 
-# детекция текстом + exemplar-бокс
+# text detection + exemplar box
 curl -s -X POST http://127.0.0.1:8080/detect -H 'Content-Type: application/json' \
   -d '{"image_path":"/path/frame.png","text_prompt":"a cat",
        "exemplars":[{"box":{"x0":200,"y0":100,"x1":400,"y1":300},"label":"pos"}]}'
 
-# видео: upload + track
+# video: upload + track
 curl -s -F 'file=@video.mp4' http://127.0.0.1:8080/video/upload
 curl -s -X POST http://127.0.0.1:8080/video/track -H 'Content-Type: application/json' \
   -d '{"video_id":"v1","points":[{"x":315,"y":250}],"max_frames":10}'
 
-# видео: поток
+# video: stream
 curl -s -X POST http://127.0.0.1:8080/video/open -H 'Content-Type: application/json' \
   -d '{"url":"rtsp://cam.local/stream1"}'
 ```
@@ -156,12 +160,12 @@ mask = base64.b64decode(r["masks"][0]["mask_base64"])  # bytes, 0/255
 w, h = r["masks"][0]["width"], r["masks"][0]["height"]
 ```
 
-## Ограничения
+## Limitations
 
-- Один слот = один `sam3_state` (энкодер ViT ~2500 узлов) — параллелизм ограничен
-  числом слотов и памятью (SAM3 f16 на GPU: ~1.7GB веса + активации).
-- q4_1 на GPU поддерживается в новой базе ggml (strix-llama, MMQ RDNA3.5);
-  в старой PABannier-базе — только CPU.
-- Для живых потоков ffmpeg-декодер читает кадры последовательно; «секунды»
-  соответствуют `frame / fps`, покадровый seek нестабилен.
-- Веб-UI использует fetch на тот же origin (same-origin, CORS не требуется).
+- One slot = one `sam3_state` (ViT encoder ~2500 nodes) — parallelism is bounded
+  by the number of slots and memory (SAM3 f16 on GPU: ~1.7GB weights + activations).
+- q4_1 on GPU is supported in the new ggml base (strix-llama, MMQ RDNA3.5);
+  in the old PABannier base — CPU only.
+- For live streams the ffmpeg decoder reads frames sequentially; "seconds"
+  correspond to `frame / fps`, frame-accurate seek is unstable.
+- The web UI uses fetch on the same origin (same-origin, CORS not required).
