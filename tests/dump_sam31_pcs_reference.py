@@ -94,6 +94,8 @@ def _pretokenize(text):
         elif c.isdigit():
             tokens.append(c)
             i += 1
+        elif c.isspace():
+            i += 1
         else:
             start = i
             while i < n and not text[i].isspace() and not text[i].isalpha() and not text[i].isdigit():
@@ -193,6 +195,8 @@ def main():
     _cfg_path = os.path.join(args.model_dir, "config.json")
     with open(_cfg_path) as _f:
         _cfg = _json.load(_f)
+    # The official SAM 3 ViT uses layer_norm_eps=1e-5, but the HF config.json
+    # says 1e-6; override both to match sam3.cpp (which hard-codes 1e-5).
     _cfg["vision_config"]["layer_norm_eps"] = 1e-5
     _cfg["vision_config"]["backbone_config"]["layer_norm_eps"] = 1e-5
     _tmp_cfg = os.path.join(args.outdir, "config_eps1e5.json")

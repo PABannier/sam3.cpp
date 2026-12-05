@@ -4116,6 +4116,11 @@ static struct ggml_tensor* sam3_build_causal_mask(struct ggml_context* ctx, int 
 // mask_data must hold L*L ggml_fp16_t values.
 // mask[kv][q] = 0 if kv <= q AND token_ids[kv] != 0 (padding), -inf otherwise.
 // token_ids may be nullptr (no padding masking — e.g. legacy test paths).
+//
+// NOTE: the padding term only masks positions after EOT (token id 0), which are
+// masked downstream anyway, so valid-token features are unchanged. The official
+// CLIP tower uses a pure causal mask; the padding mask only makes text features
+// bit-match the transformers reference. It is not a correctness fix for SAM 3.
 static void sam3_fill_causal_mask(ggml_fp16_t* mask_data, int L, const int32_t* token_ids = nullptr) {
     const ggml_fp16_t zero = ggml_fp32_to_fp16(0.0f);
     const ggml_fp16_t neginf = ggml_fp32_to_fp16(-INFINITY);
