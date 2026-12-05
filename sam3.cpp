@@ -948,14 +948,17 @@ struct sam3_masklet {
     bool  confirmed   = false;
     int   mds_sum     = 0;
 
-    // last predicted mask logits (owned by tracker ctx)
+    // last predicted mask logits
     struct ggml_tensor* mask_logits = nullptr;  // [1, 1, 288, 288]
     struct ggml_tensor* obj_ptr = nullptr;      // [1, 256]
 };
 
+// Memory-bank contents live on the host: they are only ever re-uploaded as
+// graph inputs, so there is nothing to own on the backend and dropping a slot
+// releases it. (A shared fixed-size ggml context ran out of tensor objects
+// after ~1365 masklet-frames, see #36.)
 struct sam3_memory_slot {
-    struct ggml_tensor* spatial_feats  = nullptr;  // [64, 72, 72]
-    struct ggml_tensor* spatial_pe     = nullptr;  // [64, 72, 72]
+    std::vector<float>  spatial_feats;          // [64 * N], N = H*H or perceiver latents
     int                 frame_index    = -1;
     bool                is_cond_frame  = false;
 };
@@ -969,14 +972,9 @@ struct sam3_tracker {
     std::vector<sam3_masklet> pending;
 
     std::map<int, std::vector<sam3_memory_slot>> mem_banks;
-    std::map<int, std::vector<std::pair<int, struct ggml_tensor*>>> ptr_banks;
+    std::map<int, std::vector<std::pair<int, std::vector<float>>>> ptr_banks;  // (frame, obj_ptr[D])
 
-    struct ggml_context* ctx = nullptr;
     ggml_backend_buffer_t buffer = nullptr;
-
-    // Per-tensor backend buffers allocated by sam3_encode_memory / sam3_store_obj_ptr.
-    // Tracked here so they can be freed on tracker reset.
-    std::vector<ggml_backend_buffer_t> owned_buffers;
 
     // Cached PE / RoPE data — pure functions of fixed hyperparameters, computed once.
     bool pe_caches_valid = false;
@@ -5673,8 +5671,7 @@ static bool edgetam_perceiver_forward(
         const std::vector<float>& mem_features,  // [64 * H * W]
         const std::vector<float>& mem_pos,        // [64 * H * W]
         int H, int W,
-        std::vector<float>& out_latents,          // output: [512 * 64]
-        std::vector<float>& out_pos) {            // output: [512 * 64]
+        std::vector<float>& out_latents) {        // output: [512 * 64]
     auto t_start = std::chrono::high_resolution_clock::now();
 
     const auto& perc = model.perceiver;
@@ -5869,7 +5866,6 @@ static bool edgetam_perceiver_forward(
 
     const int N_total = N_1d + N_2d;  // 512
     out_latents.resize(N_total * D);
-    out_pos.resize(N_total * D);
 
     // 1D latents: first 256 tokens
     memcpy(out_latents.data(), result_1d.data(), D * N_1d * sizeof(float));
@@ -5883,24 +5879,6 @@ static bool edgetam_perceiver_forward(
     // is identical. So we can just copy directly.
     memcpy(out_latents.data() + D * N_1d, result_2d.data(),
            D * N_2d * sizeof(float));
-
-    // ── Position encodings ──────────────────────────────────────────────
-    // 1D path: pos is all zeros (no spatial meaning for global tokens)
-    memset(out_pos.data(), 0, D * N_1d * sizeof(float));
-
-    // 2D path: sinusoidal PE for a 16×16 grid with dim=64
-    // sam3_sinusoidal_pe_2d produces [D, W, H] layout = [64, 16, 16] = [64 * 256]
-    auto pe_2d = sam3_sinusoidal_pe_2d(nw, nw, D);
-    // The PE is in [D, nw_w, nw_h] spatial layout. The 2D latents are indexed
-    // by window (wh, ww) in row-major order. The PE spatial index is
-    // (w + h * nw_w) matching our window index (wh * nw_w + ww) only if
-    // we interpret h=wh, w=ww. sam3_sinusoidal_pe_2d stores as:
-    //   pe[c + x * D + y * D * W]  where x=col, y=row
-    // Window index = wh * nw_w + ww, so we need pe at (y=wh, x=ww):
-    //   pe[c + ww * D + wh * D * nw_w]
-    // Flat token index = wh * nw_w + ww, so dst offset = (wh*nw_w + ww) * D.
-    // We can just copy the PE directly since the spatial ordering matches.
-    memcpy(out_pos.data() + D * N_1d, pe_2d.data(), D * N_2d * sizeof(float));
 
     auto t_end = std::chrono::high_resolution_clock::now();
     auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(t_end - t_start).count();
@@ -10980,7 +10958,7 @@ static sam3_prop_output sam3_propagate_single(
     sam3_tracker& tracker, sam3_state& state, const sam3_model& model,
     const sam3_masklet& masklet,
     const std::vector<sam3_memory_slot>& mem_bank,
-    const std::vector<std::pair<int, struct ggml_tensor*>>& ptr_bank) {
+    const std::vector<std::pair<int, std::vector<float>>>& ptr_bank) {
     sam3_prop_output output = {};
     const auto& hp = model.hparams;
     const int D = hp.neck_dim, MD = hp.mem_out_dim;
@@ -10999,27 +10977,23 @@ static sam3_prop_output sam3_propagate_single(
     int n_sel = (int)sel.size();
     std::vector<std::vector<float>> slot_feats(n_sel), slot_pes(n_sel);
     std::vector<int> spatial_tpos(n_sel, 1);  // default t_pos=1 for non-cond
+    // The spatial PE is the same for every slot: sinusoidal over the feature
+    // grid, or (perceiver) zeros for the 1D latents + a 16x16 sinusoidal grid
+    // for the 2D latents. Build it once instead of storing a copy per slot.
+    sam3_ensure_tracker_pe_caches(tracker, hp, H);
+    std::vector<float> slot_pe;
+    if (use_perceiver) {
+        const int N_1d = hp.perceiver_n_latents_1d;
+        const int N_2d = hp.perceiver_n_latents_2d;
+        slot_pe.assign(MD * N_per_slot, 0.0f);
+        auto pe_2d = sam3_sinusoidal_pe_2d(16, 16, MD);
+        memcpy(slot_pe.data() + MD * N_1d, pe_2d.data(), MD * N_2d * sizeof(float));
+    } else {
+        slot_pe = tracker.cached_sinpe_64;
+    }
     for (int s = 0; s < n_sel; ++s) {
-        slot_feats[s].resize(MD * N_per_slot);
-        ggml_backend_tensor_get(mem_bank[sel[s]].spatial_feats,
-                                slot_feats[s].data(), 0, MD * N_per_slot * sizeof(float));
-        slot_pes[s].resize(MD * N_per_slot);
-        if (mem_bank[sel[s]].spatial_pe) {
-            ggml_backend_tensor_get(mem_bank[sel[s]].spatial_pe,
-                                    slot_pes[s].data(), 0, MD * N_per_slot * sizeof(float));
-        } else {
-            sam3_ensure_tracker_pe_caches(tracker, hp, H);
-            if (use_perceiver) {
-                // For perceiver: zeros for 1D tokens, sinusoidal for 2D tokens
-                const int N_1d = hp.perceiver_n_latents_1d;
-                const int N_2d = hp.perceiver_n_latents_2d;
-                memset(slot_pes[s].data(), 0, MD * N_1d * sizeof(float));
-                auto pe_2d = sam3_sinusoidal_pe_2d(16, 16, MD);
-                memcpy(slot_pes[s].data() + MD * N_1d, pe_2d.data(), MD * N_2d * sizeof(float));
-            } else {
-                slot_pes[s] = tracker.cached_sinpe_64;
-            }
-        }
+        slot_feats[s] = mem_bank[sel[s]].spatial_feats;
+        slot_pes[s] = slot_pe;
         spatial_tpos[s] = mem_bank[sel[s]].is_cond_frame ? 0 : (n_sel - s);
     }
 
@@ -11028,8 +11002,7 @@ static sam3_prop_output sam3_propagate_single(
     std::vector<int> ptr_tpos(P);
     int cur_frame = tracker.frame_index;
     for (int p = 0; p < P; ++p) {
-        obj_ptrs[p].resize(D);
-        ggml_backend_tensor_get(ptr_bank[p].second, obj_ptrs[p].data(), 0, D * sizeof(float));
+        obj_ptrs[p] = ptr_bank[p].second;
         // Use actual frame distance (matches Python: abs(frame_idx - t))
         ptr_tpos[p] = std::abs(cur_frame - ptr_bank[p].first);
         if (ptr_tpos[p] < 1) ptr_tpos[p] = 1;  // minimum distance of 1
@@ -11284,35 +11257,9 @@ static std::vector<std::pair<int, int>> sam3_match_detections(
     return matches;
 }
 
-static void sam3_free_owned_buffer(sam3_tracker& tracker, ggml_backend_buffer_t buffer) {
-    if (!buffer) return;
-    auto& ob = tracker.owned_buffers;
-    for (auto it = ob.begin(); it != ob.end(); ++it) {
-        if (*it == buffer) {
-            ob.erase(it);
-            break;
-        }
-    }
-    ggml_backend_buffer_free(buffer);
-}
-
-static void sam3_free_memory_slot(sam3_tracker& tracker, const sam3_memory_slot& slot) {
-    if (slot.spatial_feats) sam3_free_owned_buffer(tracker, slot.spatial_feats->buffer);
-    if (slot.spatial_pe)    sam3_free_owned_buffer(tracker, slot.spatial_pe->buffer);
-}
-
 static void sam3_drop_instance(sam3_tracker& tracker, int inst_id) {
-    auto mb = tracker.mem_banks.find(inst_id);
-    if (mb != tracker.mem_banks.end()) {
-        for (const auto& slot : mb->second) sam3_free_memory_slot(tracker, slot);
-        tracker.mem_banks.erase(mb);
-    }
-    auto pb = tracker.ptr_banks.find(inst_id);
-    if (pb != tracker.ptr_banks.end()) {
-        for (const auto& entry : pb->second)
-            if (entry.second) sam3_free_owned_buffer(tracker, entry.second->buffer);
-        tracker.ptr_banks.erase(pb);
-    }
+    tracker.mem_banks.erase(inst_id);
+    tracker.ptr_banks.erase(inst_id);
 }
 
 static void sam3_update_tracker(sam3_tracker& tracker, int frame_idx) {
@@ -11436,44 +11383,22 @@ static bool sam3_encode_memory(
             md[i] += no_obj_emb[i % MD];
     }
 
-    if (!tracker.ctx) {
-        struct ggml_init_params tp = {ggml_tensor_overhead() * 4096, nullptr, true};
-        tracker.ctx = ggml_init(tp);
-    }
-
     // ── EdgeTAM perceiver: compress memory features before storage ───────
     if (hp.has_perceiver) {
         // Compute sinusoidal PE for memory features (needed as perceiver input)
         sam3_ensure_tracker_pe_caches(tracker, hp, H);
         const auto& mem_pos = tracker.cached_sinpe_64;
 
-        std::vector<float> perc_latents, perc_pos;
-        if (!edgetam_perceiver_forward(model, md, mem_pos, H, H,
-                                        perc_latents, perc_pos)) {
+        std::vector<float> perc_latents;
+        if (!edgetam_perceiver_forward(model, md, mem_pos, H, H, perc_latents)) {
             fprintf(stderr, "%s: perceiver forward failed\n", __func__);
             return false;
         }
 
         // Store perceiver output: [MD=64, N_perc] (N_1d + N_2d latents)
         const int N_perc = hp.perceiver_n_latents_1d + hp.perceiver_n_latents_2d;
-        auto* st = ggml_new_tensor_2d(tracker.ctx, GGML_TYPE_F32, MD, N_perc);
-        auto* sb = ggml_backend_alloc_buffer(model.backend, MD * N_perc * sizeof(float));
-        struct ggml_tallocr ta_perc = ggml_tallocr_new(sb);
-        ggml_tallocr_alloc(&ta_perc, st);
-        tracker.owned_buffers.push_back(sb);
-        ggml_backend_tensor_set(st, perc_latents.data(), 0, MD * N_perc * sizeof(float));
-
-        // Store perceiver PE: [MD=64, 512] (first 256 zeros, last 256 sinusoidal)
-        auto* spe = ggml_new_tensor_2d(tracker.ctx, GGML_TYPE_F32, MD, N_perc);
-        auto* speb = ggml_backend_alloc_buffer(model.backend, MD * N_perc * sizeof(float));
-        struct ggml_tallocr ta_perc2 = ggml_tallocr_new(speb);
-        ggml_tallocr_alloc(&ta_perc2, spe);
-        tracker.owned_buffers.push_back(speb);
-        ggml_backend_tensor_set(spe, perc_pos.data(), 0, MD * N_perc * sizeof(float));
-
         sam3_memory_slot slot;
-        slot.spatial_feats = st;
-        slot.spatial_pe = spe;
+        slot.spatial_feats = std::move(perc_latents);
         slot.frame_index = frame_idx;
         slot.is_cond_frame = is_cond;
         auto& bk = tracker.mem_banks[inst_id];
@@ -11482,41 +11407,19 @@ static bool sam3_encode_memory(
             bool removed = false;
             for (auto it = bk.begin(); it != bk.end(); ++it)
                 if (!it->is_cond_frame) {
-                    sam3_free_memory_slot(tracker, *it);
                     bk.erase(it);
                     removed = true;
                     break;
                 }
-            if (!removed) {
-                sam3_free_memory_slot(tracker, bk[1]);
-                bk.erase(bk.begin() + 1);
-            }
+            if (!removed) bk.erase(bk.begin() + 1);
         }
         return true;
     }
 
     // ── Standard path (SAM2/SAM3): store raw [MD, H, H] features ────────
     // Store spatial features
-    auto* st = ggml_new_tensor_4d(tracker.ctx, GGML_TYPE_F32, MD, H, H, 1);
-    auto* sb = ggml_backend_alloc_buffer(model.backend, MD * H * H * sizeof(float));
-    struct ggml_tallocr ta = ggml_tallocr_new(sb);
-    ggml_tallocr_alloc(&ta, st);
-    tracker.owned_buffers.push_back(sb);
-    ggml_backend_tensor_set(st, md.data(), 0, md.size() * sizeof(float));
-
-    // Compute and store sinusoidal spatial PE
-    sam3_ensure_tracker_pe_caches(tracker, hp, H);
-    const auto& pe_data = tracker.cached_sinpe_64;
-    auto* spe = ggml_new_tensor_4d(tracker.ctx, GGML_TYPE_F32, MD, H, H, 1);
-    auto* speb = ggml_backend_alloc_buffer(model.backend, MD * H * H * sizeof(float));
-    struct ggml_tallocr ta2 = ggml_tallocr_new(speb);
-    ggml_tallocr_alloc(&ta2, spe);
-    tracker.owned_buffers.push_back(speb);
-    ggml_backend_tensor_set(spe, pe_data.data(), 0, pe_data.size() * sizeof(float));
-
     sam3_memory_slot slot;
-    slot.spatial_feats = st;
-    slot.spatial_pe = spe;
+    slot.spatial_feats = std::move(md);
     slot.frame_index = frame_idx;
     slot.is_cond_frame = is_cond;
     auto& bk = tracker.mem_banks[inst_id];
@@ -11525,15 +11428,11 @@ static bool sam3_encode_memory(
         bool removed = false;
         for (auto it = bk.begin(); it != bk.end(); ++it)
             if (!it->is_cond_frame) {
-                sam3_free_memory_slot(tracker, *it);
                 bk.erase(it);
                 removed = true;
                 break;
             }
-        if (!removed) {
-            sam3_free_memory_slot(tracker, bk[1]);
-            bk.erase(bk.begin() + 1);
-        }
+        if (!removed) bk.erase(bk.begin() + 1);
     }
     return true;
 }
@@ -11542,22 +11441,9 @@ static void sam3_store_obj_ptr(
     sam3_tracker& tracker, const sam3_model& model,
     int inst_id, const float* pd, int frame_idx) {
     const int D = model.hparams.neck_dim;
-    if (!tracker.ctx) {
-        struct ggml_init_params tp = {ggml_tensor_overhead() * 4096, nullptr, true};
-        tracker.ctx = ggml_init(tp);
-    }
-    auto* pt = ggml_new_tensor_2d(tracker.ctx, GGML_TYPE_F32, D, 1);
-    auto* pb = ggml_backend_alloc_buffer(model.backend, D * sizeof(float));
-    struct ggml_tallocr ta = ggml_tallocr_new(pb);
-    ggml_tallocr_alloc(&ta, pt);
-    tracker.owned_buffers.push_back(pb);
-    ggml_backend_tensor_set(pt, pd, 0, D * sizeof(float));
     auto& bk = tracker.ptr_banks[inst_id];
-    bk.push_back({frame_idx, pt});
-    while ((int)bk.size() > model.hparams.max_obj_ptrs) {
-        sam3_free_owned_buffer(tracker, bk.front().second->buffer);
-        bk.erase(bk.begin());
-    }
+    bk.push_back({frame_idx, std::vector<float>(pd, pd + D)});
+    while ((int)bk.size() > model.hparams.max_obj_ptrs) bk.erase(bk.begin());
 }
 
 sam3_tracker_ptr sam3_create_tracker(const sam3_model& model,
@@ -11950,13 +11836,6 @@ void sam3_tracker_reset(sam3_tracker& tracker) {
     tracker.pending.clear();
     tracker.mem_banks.clear();
     tracker.ptr_banks.clear();
-    for (auto* b : tracker.owned_buffers)
-        if (b) ggml_backend_buffer_free(b);
-    tracker.owned_buffers.clear();
-    if (tracker.ctx) {
-        ggml_free(tracker.ctx);
-        tracker.ctx = nullptr;
-    }
     if (tracker.buffer) {
         ggml_backend_buffer_free(tracker.buffer);
         tracker.buffer = nullptr;
