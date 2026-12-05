@@ -1,12 +1,12 @@
 /**
  * sam3_benchmark — exhaustive latency benchmark for all model variants.
  *
- * Tracks an object (point prompt) across N video frames on CPU and Metal,
- * then prints a formatted comparison table.
+ * Tracks an object (point prompt) across N video frames on the GPU backend and
+ * on CPU, then prints a formatted comparison table.
  *
  * On POSIX systems each model × backend run is isolated in a forked subprocess
- * so that a crash (e.g. unsupported Metal op) does not kill the entire benchmark.
- * On Windows, benchmarks run in-process (no crash isolation).
+ * so that a crash (e.g. an unsupported GPU op) does not kill the entire
+ * benchmark. On Windows, benchmarks run in-process (no crash isolation).
  *
  * Usage:
  *   sam3_benchmark [options]
@@ -18,7 +18,7 @@
  *   --point-y <f>         Click point Y                (default: 250.0)
  *   --n-frames <n>        Frames to track              (default: 10)
  *   --n-threads <n>       CPU threads                  (default: 4)
- *   --cpu-only            Skip Metal runs
+ *   --cpu-only            Skip GPU runs
  *   --gpu-only            Skip CPU runs
  *   --filter <substr>     Only run models whose filename contains <substr>
  */
@@ -71,6 +71,28 @@ struct BenchResult {
 };
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
+
+// Name of the GPU backend compiled into this build. The table used to hardcode
+// "Metal", which is wrong for CUDA (or Vulkan/SYCL) builds.
+static const char * gpu_backend_name() {
+#if defined(GGML_USE_CUDA)
+    return "CUDA";
+#elif defined(GGML_USE_METAL)
+    return "Metal";
+#elif defined(GGML_USE_VULKAN)
+    return "Vulkan";
+#elif defined(GGML_USE_SYCL)
+    return "SYCL";
+#elif defined(GGML_USE_HIP)
+    return "HIP";
+#else
+    return "GPU";
+#endif
+}
+
+static const char * backend_name(bool use_gpu) {
+    return use_gpu ? gpu_backend_name() : "CPU";
+}
 
 static std::string format_size(int64_t bytes) {
     char buf[32];
@@ -324,7 +346,7 @@ static BenchResult run_benchmark_isolated(const ModelEntry & entry,
                                            int encode_img_size = 0) {
     BenchResult res;
     res.model_name = entry.name;
-    res.backend    = use_gpu ? "Metal" : "CPU";
+    res.backend    = backend_name(use_gpu);
     res.file_size  = entry.file_size;
 
 #ifdef _WIN32
@@ -477,7 +499,7 @@ int main(int argc, char ** argv) {
                 "  --point-y <f>         Click Y                (default: 250.0)\n"
                 "  --n-frames <n>        Frames to track        (default: 10)\n"
                 "  --n-threads <n>       CPU threads            (default: 4)\n"
-                "  --cpu-only            Skip Metal runs\n"
+                "  --cpu-only            Skip GPU runs\n"
                 "  --gpu-only            Skip CPU runs\n"
                 "  --filter <substr>     Filter model filenames\n",
                 argv[0]);
@@ -535,7 +557,7 @@ int main(int argc, char ** argv) {
         int ka = model_sort_key(a.entry->name);
         int kb = model_sort_key(b.entry->name);
         if (ka != kb) return ka < kb;
-        return a.use_gpu > b.use_gpu;  // Metal first
+        return a.use_gpu > b.use_gpu;  // GPU rows first
     });
 
 #ifdef _WIN32
@@ -551,7 +573,7 @@ int main(int argc, char ** argv) {
 
     for (size_t i = 0; i < runs.size(); i++) {
         const auto & run = runs[i];
-        const char * backend_str = run.use_gpu ? "Metal" : "CPU";
+        const char * backend_str = backend_name(run.use_gpu);
 
         fprintf(stderr, "[%3zu/%zu] %s (%s) ...\n",
                 i + 1, runs.size(), run.entry->name.c_str(), backend_str);
