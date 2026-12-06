@@ -20,10 +20,16 @@ cpp-httplib and nlohmann/json (vendored single-header files in
 | `--host HOST` | interface (default `127.0.0.1`) |
 | `--port PORT` | port (default `8080`) |
 | `-t, --threads N` | CPU threads |
-| `--gpu` / `--nogpu` | use the GPU (HIP/CUDA) |
+| `--gpu` / `--nogpu` | use the GPU (CUDA/HIP/Metal) |
 | `--gpu-device N` | device index |
 | `--encode-img-size N` | override the input image resolution |
 | `--slots N` | number of parallel slots |
+| `--session-ttl SEC` | evict idle tracker sessions after N s (default `300`) |
+| `--video-ttl SEC` | evict idle uploaded videos after N s (default `600`) |
+| `--job-ttl SEC` | drop finished job results after N s (default `600`) |
+| `--max-sessions N` | cap on concurrent tracking sessions (default `8`, `503` beyond) |
+| `--video-dir DIR` | directory for uploaded/downloaded videos (default: a fresh private `mkdtemp` dir) |
+| `--allow-local-paths` | allow `image_path` / local file paths in `/video/open` on non-loopback binds |
 | `--score-threshold F` | default detection score threshold (default `0.5`) |
 | `--nms-threshold F` | default NMS IoU threshold (default `0.1`) |
 | `--mask-min-area N` | cleanup: remove mask fragments ≤ N px (default `64`, `0` = off) |
@@ -57,10 +63,11 @@ present, otherwise the server default (CLI flag). `sam3_pcs_params`/
 
 ### General
 - `GET /health` — status: `{status, model, visual_only, backend, slots, slots_busy}`.
-- `GET /models` — list of `*.ggml` files in `--models-dir` (via `ls`).
+- `GET /models` — list of `*.ggml` files in `--models-dir` (scanned from the directory).
 - `POST /model/load` — hot-swap the model: `{"model": "sam3-f16"}` (a name from
   `--models-dir` without `.ggml`, or a path). Waits for all slots to become free,
-  loads the model, recreates slot states and clears tracking sessions. Response:
+  loads the model and recreates slot states. Refused (`409`) while any tracking
+  session is alive — close the sessions or wait for `--session-ttl`. Response:
   `{model, visual_only, backend}`; on error the previous model stays active.
 - `GET /` — web UI (canvas: points/box, mask overlay, video player).
 
@@ -90,14 +97,17 @@ pixels), and `fill_hole_area` can fill meaningful holes; tune the thresholds for
 the scene.
 
 ### Tracking (frame-by-frame images)
-- `POST /track/new` — create a session, `{session_id}`.
-- `POST /track/instances` — `{session_id, image_path|image_base64, points, box, multimask}` → `{instance_id}`.
-- `POST /track/frame` — `{session_id, image_path|image_base64}` → `{frame_index, detections}`.
-- `POST /track/reset` — `{session_id}`.
+- `POST /track/new` — create a session → `{id}`.
+- `POST /track/instances` — `{id, image_path|image_base64, points, box, multimask}` → `{instance_id}`.
+- `POST /track/frame` — `{id, image_path|image_base64}` → `{frame_index, detections}`.
+- `POST /track/reset` — `{id}`.
 
 ### Video
 - `POST /video/upload` — multipart field `file` → `{video_id, width, height, n_frames, fps}`.
-- `POST /video/open` — `{url}`: http(s) (downloaded to `/tmp/sam3-server-videos/`),
+  The file is stored under `--video-dir` (default: a fresh private `mkdtemp`
+  directory) as `<video_id>.bin` — the client filename is never used for the
+  on-disk name.
+- `POST /video/open` — `{url}`: http(s) (downloaded into the videos dir),
   a local file path, or `rtsp://`/`rtmp://`/`udp://` (ffmpeg reads the stream
   directly). Response: `{video_id, width, height, n_frames, fps, live}`
   (`live=true` for streams).
@@ -108,10 +118,10 @@ the scene.
   each element of `instances` becomes a separate tracking instance (its own mask
   and instance_id per frame); `text_prompt` (SAM3) additionally enables PCS
   detection on every frame with automatic association of new objects by
-  `assoc_iou_threshold`. Response: `{video_id, frames: [{index, detections:
+  `assoc_iou_threshold`. A text-only body (no points/box) seeds objects purely
+  from PCS detection. Response: `{video_id, frames: [{index, detections:
   [{box, score, iou_score, instance_id, mask}]}], time_ms}`; frame progress goes
   to the server's stderr log.
-  Response: `{video_id, frames:[{index, detections}], time_ms}`.
   For live streams `max_frames` is required (frames are indexed in read order).
 
 `mask_base64` — base64 of the **raw** bytes of the binary mask (0/255), size
@@ -164,8 +174,7 @@ w, h = r["masks"][0]["width"], r["masks"][0]["height"]
 
 - One slot = one `sam3_state` (ViT encoder ~2500 nodes) — parallelism is bounded
   by the number of slots and memory (SAM3 f16 on GPU: ~1.7GB weights + activations).
-- q4_1 on GPU is supported in the new ggml base (strix-llama, MMQ RDNA3.5);
-  in the old PABannier base — CPU only.
+- q4_1 quantization is supported by the current ggml base on both CPU and GPU.
 - For live streams the ffmpeg decoder reads frames sequentially; "seconds"
   correspond to `frame / fps`, frame-accurate seek is unstable.
 - The web UI uses fetch on the same origin (same-origin, CORS not required).

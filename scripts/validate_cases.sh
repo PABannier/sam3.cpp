@@ -11,11 +11,17 @@ set -u
 
 SERVER_URL="${1:?usage: validate_cases.sh <server_url> [cases_dir] [--threshold 0.9]}"
 CASES_DIR="${2:-tests/cases}"
-THRESHOLD="${3:-}"
+THRESHOLD_ARG=""
+shift 2 || true
 
-if [ -n "$THRESHOLD" ] && [ "$THRESHOLD" != "--threshold" ]; then
-    echo "error: third argument must be --threshold" >&2
-    exit 2
+# Remaining arguments: optional --threshold <value> (forwarded to
+# scripts/validate_case.py, which falls back to case.json's "threshold").
+if [ "$#" -gt 0 ]; then
+    if [ "$1" != "--threshold" ] || [ "$#" -lt 2 ]; then
+        echo "error: expected '--threshold <value>'" >&2
+        exit 2
+    fi
+    THRESHOLD_ARG="--threshold $2"
 fi
 
 if [ ! -d "$CASES_DIR" ]; then
@@ -41,7 +47,8 @@ for case_dir in "$CASES_DIR"/*/; do
     [ -f "$case_dir/case.json" ] || continue
     n_total=$((n_total + 1))
     echo "=== case: $case_dir ==="
-    if $PY_RUNNER scripts/validate_case.py "$SERVER_URL" "$case_dir"; then
+    # shellcheck disable=SC2086
+    if $PY_RUNNER scripts/validate_case.py "$SERVER_URL" "$case_dir" $THRESHOLD_ARG; then
         n_pass=$((n_pass + 1))
     else
         failed+=("$case_dir")

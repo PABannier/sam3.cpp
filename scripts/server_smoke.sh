@@ -5,7 +5,7 @@ set -euo pipefail
 
 SERVER="${1:-build/examples/sam3-server}"
 MODEL="${2:-models/sam2.1_hiera_tiny_f16.ggml}"
-IMAGE="${3:-/tmp/opencode/frame0.png}"
+IMAGE="${3:-tests/cat.jpg}"
 VIDEO="${4:-}"
 PORT=8123
 BASE="http://127.0.0.1:${PORT}"

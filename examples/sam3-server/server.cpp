@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
@@ -43,7 +44,14 @@
 #include <vector>
 
 #include <sys/stat.h>
+#ifdef _WIN32
+#include <direct.h>
+#include <process.h>
+#define mkdir(path, mode) _mkdir(path)
+#define unlink _unlink
+#else
 #include <unistd.h>
+#endif
 
 using json = nlohmann::json;
 
@@ -71,6 +79,9 @@ struct server_params {
     int         session_ttl_sec = 300;
     int         video_ttl_sec   = 600;
     int         job_ttl_sec     = 600;
+    int         max_sessions    = 8;
+    bool        allow_local_paths = false;
+    std::string video_dir;  // empty: mkdtemp at startup
 };
 
 static void print_usage(const char * argv0) {
@@ -95,6 +106,11 @@ static void print_usage(const char * argv0) {
         "      --session-ttl <sec>   evict idle tracker sessions after N s (default: 300)\n"
         "      --video-ttl <sec>     evict idle uploaded videos after N s (default: 600)\n"
         "      --job-ttl <sec>       drop finished job results after N s (default: 600)\n"
+        "      --max-sessions <n>    cap on concurrent tracking sessions (default: 8)\n"
+        "      --video-dir <dir>     directory for uploaded/downloaded videos\n"
+        "                            (default: a fresh mkdtemp dir under the system temp)\n"
+        "      --allow-local-paths   allow image_path and local file paths in\n"
+        "                            /video/open when not bound to loopback\n"
         "  -h, --help               show this help\n",
         argv0);
 }
@@ -127,6 +143,9 @@ static bool parse_args(int argc, char ** argv, server_params & sp) {
         else if (arg == "--session-ttl")                  sp.session_ttl_sec = atoi(next(arg.c_str()).c_str());
         else if (arg == "--video-ttl")                    sp.video_ttl_sec = atoi(next(arg.c_str()).c_str());
         else if (arg == "--job-ttl")                      sp.job_ttl_sec = atoi(next(arg.c_str()).c_str());
+        else if (arg == "--max-sessions")                 sp.max_sessions = atoi(next(arg.c_str()).c_str());
+        else if (arg == "--video-dir")                    sp.video_dir = next(arg.c_str());
+        else if (arg == "--allow-local-paths")            sp.allow_local_paths = true;
         else if (arg == "-h" || arg == "--help")          { print_usage(argv[0]); exit(0); }
         else {
             fprintf(stderr, "error: unknown argument: %s\n", arg.c_str());
@@ -191,8 +210,12 @@ static std::vector<uint8_t> base64_decode(const std::string & s) {
 // ── image helpers ─────────────────────────────────────────────────────────
 
 static bool load_image_from_json(const json & req, sam3_image & img,
-                                 std::string & err) {
+                                 std::string & err, bool allow_local_paths) {
     if (req.contains("image_path") && req["image_path"].is_string()) {
+        if (!allow_local_paths) {
+            err = "image_path is disabled; use image_base64 or start with --allow-local-paths";
+            return false;
+        }
         img = sam3_load_image(req["image_path"].get<std::string>());
         if (img.data.empty()) {
             err = "failed to load image from path";
@@ -350,6 +373,42 @@ int main(int argc, char ** argv) {
         sp.model_path = sp.models_dir + "/" + sp.model_path + ".ggml";
     }
 
+    // Upload/download directory: never derive on-disk names from client input
+    // (upload filenames are untrusted and were a shell-injection vector) —
+    // files are stored as <video_id>.bin. Default: a fresh private mkdtemp
+    // directory; --video-dir makes it explicit.
+    if (sp.video_dir.empty()) {
+#ifdef _WIN32
+        char tmp[MAX_PATH];
+        if (GetTempPathA(MAX_PATH, tmp) == 0) {
+            fprintf(stderr, "sam3-server: failed to locate temp dir\n");
+            return 1;
+        }
+        sp.video_dir = std::string(tmp) + "sam3-server-videos-" +
+                       std::to_string(_getpid());
+        if (mkdir(sp.video_dir.c_str(), 0700) != 0) {
+            fprintf(stderr, "sam3-server: failed to create %s\n", sp.video_dir.c_str());
+            return 1;
+        }
+#else
+        std::string pattern = "/tmp/sam3-server-videos-XXXXXX";
+        std::vector<char> buf(pattern.begin(), pattern.end());
+        buf.push_back('\0');
+        char * made = mkdtemp(buf.data());
+        if (!made) {
+            fprintf(stderr, "sam3-server: mkdtemp failed\n");
+            return 1;
+        }
+        sp.video_dir = made;
+#endif
+    } else {
+        if (mkdir(sp.video_dir.c_str(), 0755) != 0 && errno != EEXIST) {
+            fprintf(stderr, "sam3-server: failed to create %s\n", sp.video_dir.c_str());
+            return 1;
+        }
+    }
+    fprintf(stderr, "sam3-server: videos dir: %s\n", sp.video_dir.c_str());
+
     sam3_params params;
     params.model_path      = sp.model_path;
     params.n_threads       = sp.n_threads;
@@ -461,6 +520,21 @@ int main(int argc, char ** argv) {
                 ~flag_reset() { f->store(false); }
             } switching_done{&model_switching};
 
+            // Live tracker sessions hold states/trackers built on the current
+            // model; swapping underneath them is a use-after-free. model_switching
+            // is already set, so /track/new is refused from here on — if any
+            // session still exists it is either idle (TTL will reap it) or
+            // in flight. Refuse rather than tearing down user sessions.
+            {
+                std::lock_guard<std::mutex> lock(sessions_mtx);
+                if (!sessions.empty()) {
+                    res.status = 409;
+                    res.set_content(json{{"error", "active tracker sessions exist; close them or wait for --session-ttl before switching models"}}.dump(),
+                                    "application/json");
+                    return;
+                }
+            }
+
             // Wait for running background jobs (they hold slots); then block
             // until all slots are free (no inference in flight).
             while (active_jobs.load() > 0) {
@@ -553,7 +627,7 @@ int main(int argc, char ** argv) {
             json body = json::parse(req.body);
             sam3_image img;
             std::string err;
-            if (!load_image_from_json(body, img, err)) {
+            if (!load_image_from_json(body, img, err, sp.allow_local_paths || sp.host == "127.0.0.1" || sp.host == "localhost" || sp.host == "::1")) {
                 res.status = 400;
                 res.set_content(json{{"error", err}}.dump(), "application/json");
                 return;
@@ -599,7 +673,7 @@ int main(int argc, char ** argv) {
             json body = json::parse(req.body);
             sam3_image img;
             std::string err;
-            if (!load_image_from_json(body, img, err)) {
+            if (!load_image_from_json(body, img, err, sp.allow_local_paths || sp.host == "127.0.0.1" || sp.host == "localhost" || sp.host == "::1")) {
                 res.status = 400;
                 res.set_content(json{{"error", err}}.dump(), "application/json");
                 return;
@@ -657,6 +731,21 @@ int main(int argc, char ** argv) {
 
     // ── /track/new ──
     svr.Post("/track/new", [&](const httplib::Request &, httplib::Response & res) {
+        if (model_switching.load()) {
+            res.status = 503;
+            res.set_content(json{{"error", "model switch in progress, retry shortly"}}.dump(),
+                            "application/json");
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(sessions_mtx);
+            if ((int) sessions.size() >= sp.max_sessions) {
+                res.status = 503;
+                res.set_content(json{{"error", "too many sessions (see --max-sessions)"}}.dump(),
+                                "application/json");
+                return;
+            }
+        }
         auto sess = std::make_shared<tracker_session>();
         if (visual_only) {
             sam3_visual_track_params vp;
@@ -711,7 +800,7 @@ int main(int argc, char ** argv) {
             sess->last_access_sec.store((int64_t)time(nullptr));
             sam3_image img;
             std::string err;
-            if (!load_image_from_json(body, img, err)) {
+            if (!load_image_from_json(body, img, err, sp.allow_local_paths || sp.host == "127.0.0.1" || sp.host == "localhost" || sp.host == "::1")) {
                 res.status = 400;
                 res.set_content(json{{"error", err}}.dump(), "application/json");
                 return;
@@ -764,7 +853,7 @@ int main(int argc, char ** argv) {
             // instance must be added on the current (already encoded) frame
             sam3_image img;
             std::string err;
-            if (!load_image_from_json(body, img, err)) {
+            if (!load_image_from_json(body, img, err, sp.allow_local_paths || sp.host == "127.0.0.1" || sp.host == "localhost" || sp.host == "::1")) {
                 res.status = 400;
                 res.set_content(json{{"error", err}}.dump(), "application/json");
                 return;
@@ -831,17 +920,13 @@ int main(int argc, char ** argv) {
             res.set_content(json{{"error", "empty file"}}.dump(), "application/json");
             return;
         }
-        const std::string base = "/tmp/sam3-server-videos";
-        mkdir(base.c_str(), 0755);
-
-        std::string id   = "v" + std::to_string(++video_counter);
-        std::string name = file.filename;
-        auto pos = name.find_last_of("/\\");
-        if (pos != std::string::npos) name = name.substr(pos + 1);
-        if (name.empty()) name = "video.bin";
+        // Never derive the on-disk name from the client filename: ffmpeg
+        // probes by content, and client filenames are untrusted input.
+        const std::string & base = sp.video_dir;
+        std::string id = "v" + std::to_string(++video_counter);
 
         auto sess = std::make_shared<video_session>();
-        sess->path = base + "/" + id + "_" + name;
+        sess->path = base + "/" + id + ".bin";
         {
             FILE * fh = fopen(sess->path.c_str(), "wb");
             if (!fh) {
@@ -885,8 +970,7 @@ int main(int argc, char ** argv) {
                 res.set_content(json{{"error", "missing 'url'"}}.dump(), "application/json");
                 return;
             }
-            const std::string base = "/tmp/sam3-server-videos";
-            mkdir(base.c_str(), 0755);
+            const std::string & base = sp.video_dir;
             std::string id = "v" + std::to_string(++video_counter);
             auto sess = std::make_shared<video_session>();
             bool downloaded = false;
@@ -917,12 +1001,7 @@ int main(int argc, char ** argv) {
                     res.set_content(json{{"error", "invalid url"}}.dump(), "application/json");
                     return;
                 }
-                std::string name = "download.bin";
-                size_t last = path.find_last_of('/');
-                if (last != std::string::npos && last + 1 < path.size())
-                    name = path.substr(last + 1);
-                if (name.empty()) name = "download.bin";
-                sess->path = base + "/" + id + "_" + name;
+                sess->path = base + "/" + id + ".bin";
                 FILE * fh = fopen(sess->path.c_str(), "wb");
                 if (!fh) {
                     res.status = 500;
@@ -949,6 +1028,16 @@ int main(int argc, char ** argv) {
                 sess->path = url;  // ffmpeg reads streams directly
                 live = true;
             } else {
+                // Arbitrary local file reads are fine for a loopback dev
+                // tool, but must be opt-in when the server listens on a
+                // non-loopback interface.
+                if (!(sp.allow_local_paths || sp.host == "127.0.0.1" ||
+                      sp.host == "localhost" || sp.host == "::1")) {
+                    res.status = 403;
+                    res.set_content(json{{"error", "local file paths are disabled; use /video/upload or start with --allow-local-paths"}}.dump(),
+                                    "application/json");
+                    return;
+                }
                 struct stat st;
                 if (stat(url.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
                     res.status = 404;
@@ -1209,7 +1298,13 @@ int main(int argc, char ** argv) {
                                     "application/json");
                     return;
                 }
-                inst_params.push_back(p);
+                // Text-only prompt: there is no PVS instance to seed; the
+                // tracker's PCS re-detection (vp.text_prompt) seeds objects.
+                // Pushing an empty sam3_pvs_params would make
+                // sam3_tracker_add_instance fail with "failed to add instance".
+                if (!(p.pos_points.empty() && p.neg_points.empty() && !p.use_box)) {
+                    inst_params.push_back(p);
+                }
             }
 
             int n = sess->info.n_frames;
@@ -1335,7 +1430,7 @@ int main(int argc, char ** argv) {
                 for (auto it = videos.begin(); it != videos.end();) {
                     if (now - it->second->last_access_sec.load() > sp.video_ttl_sec) {
                         const std::string & p = it->second->path;
-                        if (p.rfind("/tmp/sam3-server-videos", 0) == 0) {
+                        if (p.rfind(sp.video_dir, 0) == 0) {
                             unlink(p.c_str());
                         }
                         it = videos.erase(it);
