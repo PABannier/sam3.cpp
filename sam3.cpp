@@ -3913,6 +3913,35 @@ static struct ggml_tensor* sam3_vit_block_forward(struct ggml_context* ctx,
 
     return x;
 }
+// ── 2D convolution with precision-preserving im2col ───────────────────────
+// ggml_conv_2d (since ggml efee796c, "uniformize im2col dst_type for all conv
+// ops") builds its im2col buffer in F16 for every kernel type except BF16, so
+// F32 activations are rounded to half precision before the matmul. On the f32
+// SAM 3 ViT this adds a ~3e-4 relative error at the patch embedding that grows
+// to ~40 absolute by block 23. Mirror ggml_conv_2d but keep the im2col buffer
+// in F32 unless the kernel itself is F16 (then F16 is lossless w.r.t. the
+// kernel and matches the previous ggml behaviour for f16 models).
+static struct ggml_tensor* sam3_conv_2d(struct ggml_context* ctx, struct ggml_tensor* a, struct ggml_tensor* b,
+                                        int s0, int s1, int p0, int p1, int d0, int d1) {
+    const enum ggml_type im2col_type = (a->type == GGML_TYPE_F16) ? GGML_TYPE_F16 : GGML_TYPE_F32;
+    auto* im2col = ggml_im2col(ctx, a, b, s0, s1, p0, p1, d0, d1, true, im2col_type);  // [N, OH, OW, IC*KH*KW]
+    auto* result = ggml_mul_mat(ctx,
+        ggml_reshape_2d(ctx, im2col, im2col->ne[0], im2col->ne[3] * im2col->ne[2] * im2col->ne[1]),
+        ggml_reshape_2d(ctx, a, a->ne[0] * a->ne[1] * a->ne[2], a->ne[3]));
+    result = ggml_reshape_4d(ctx, result, im2col->ne[1], im2col->ne[2], im2col->ne[3], a->ne[3]);  // [OC, N, OH, OW]
+    return ggml_cont(ctx, ggml_permute(ctx, result, 0, 1, 3, 2));                                   // [N, OC, OH, OW]
+}
+
+// kernel-size stride, no padding (ggml_conv_2d_sk_p0 equivalent)
+static struct ggml_tensor* sam3_conv_2d_sk_p0(struct ggml_context* ctx, struct ggml_tensor* a, struct ggml_tensor* b) {
+    return sam3_conv_2d(ctx, a, b, a->ne[0], a->ne[1], 0, 0, 1, 1);
+}
+
+// stride 1, half padding (ggml_conv_2d_s1_ph equivalent)
+static struct ggml_tensor* sam3_conv_2d_s1_ph(struct ggml_context* ctx, struct ggml_tensor* a, struct ggml_tensor* b) {
+    return sam3_conv_2d(ctx, a, b, 1, 1, a->ne[0] / 2, a->ne[1] / 2, 1, 1);
+}
+
 
 // Build the full ViT graph.
 // Input: [img_size, img_size, 3, 1] (ggml convention: [W, H, C, B])
@@ -3924,7 +3953,7 @@ static struct ggml_tensor* sam3_build_vit_prefix_graph(struct ggml_context* ctx,
     const int E = hp.vit_embed_dim;  // 1024
 
     // Patch embedding: ggml conv outputs [W, H, E, 1], permute to [E, W, H, B]
-    auto* x = ggml_conv_2d_sk_p0(ctx, model.vit.patch_embed_w, input);
+    auto* x = sam3_conv_2d_sk_p0(ctx, model.vit.patch_embed_w, input);
     x = ggml_cont(ctx, ggml_permute(ctx, x, 1, 2, 0, 3));
 
     // pos_embed [E, 24, 24] is Hiera pretrained resolution — tile to [E, W, H]
@@ -3997,9 +4026,9 @@ static void sam3_build_neck_graph(struct ggml_context* ctx,
         s0 = ggml_gelu_erf(ctx, s0);
         s0 = ggml_conv_transpose_2d_p0(ctx, sam3_conv_transpose_weight(ctx, neck.scales[0].deconv2_w), s0, 2);
         s0 = add_bias(s0, neck.scales[0].deconv2_b);
-        s0 = ggml_conv_2d_sk_p0(ctx, neck.scales[0].conv1x1_w, s0);
+        s0 = sam3_conv_2d_sk_p0(ctx, neck.scales[0].conv1x1_w, s0);
         s0 = add_bias(s0, neck.scales[0].conv1x1_b);
-        s0 = ggml_conv_2d_s1_ph(ctx, neck.scales[0].conv3x3_w, s0);
+        s0 = sam3_conv_2d_s1_ph(ctx, neck.scales[0].conv3x3_w, s0);
         s0 = add_bias(s0, neck.scales[0].conv3x3_b);
         out[0] = ggml_cont(ctx, ggml_permute(ctx, s0, 1, 2, 0, 3));
     }
@@ -4008,18 +4037,18 @@ static void sam3_build_neck_graph(struct ggml_context* ctx,
     {
         auto* s1 = ggml_conv_transpose_2d_p0(ctx, sam3_conv_transpose_weight(ctx, neck.scales[1].deconv1_w), x, 2);
         s1 = add_bias(s1, neck.scales[1].deconv1_b);
-        s1 = ggml_conv_2d_sk_p0(ctx, neck.scales[1].conv1x1_w, s1);
+        s1 = sam3_conv_2d_sk_p0(ctx, neck.scales[1].conv1x1_w, s1);
         s1 = add_bias(s1, neck.scales[1].conv1x1_b);
-        s1 = ggml_conv_2d_s1_ph(ctx, neck.scales[1].conv3x3_w, s1);
+        s1 = sam3_conv_2d_s1_ph(ctx, neck.scales[1].conv3x3_w, s1);
         s1 = add_bias(s1, neck.scales[1].conv3x3_b);
         out[1] = ggml_cont(ctx, ggml_permute(ctx, s1, 1, 2, 0, 3));
     }
 
     // Scale 2 (1×)
     {
-        auto* s2 = ggml_conv_2d_sk_p0(ctx, neck.scales[2].conv1x1_w, x);
+        auto* s2 = sam3_conv_2d_sk_p0(ctx, neck.scales[2].conv1x1_w, x);
         s2 = add_bias(s2, neck.scales[2].conv1x1_b);
-        s2 = ggml_conv_2d_s1_ph(ctx, neck.scales[2].conv3x3_w, s2);
+        s2 = sam3_conv_2d_s1_ph(ctx, neck.scales[2].conv3x3_w, s2);
         s2 = add_bias(s2, neck.scales[2].conv3x3_b);
         out[2] = ggml_cont(ctx, ggml_permute(ctx, s2, 1, 2, 0, 3));
     }
@@ -4027,9 +4056,9 @@ static void sam3_build_neck_graph(struct ggml_context* ctx,
     // Scale 3 (0.5× downsample)
     {
         auto* s3 = ggml_pool_2d(ctx, x, GGML_OP_POOL_MAX, 2, 2, 2, 2, 0, 0);
-        s3 = ggml_conv_2d_sk_p0(ctx, neck.scales[3].conv1x1_w, s3);
+        s3 = sam3_conv_2d_sk_p0(ctx, neck.scales[3].conv1x1_w, s3);
         s3 = add_bias(s3, neck.scales[3].conv1x1_b);
-        s3 = ggml_conv_2d_s1_ph(ctx, neck.scales[3].conv3x3_w, s3);
+        s3 = sam3_conv_2d_s1_ph(ctx, neck.scales[3].conv3x3_w, s3);
         s3 = add_bias(s3, neck.scales[3].conv3x3_b);
         out[3] = ggml_cont(ctx, ggml_permute(ctx, s3, 1, 2, 0, 3));
     }
@@ -4560,7 +4589,7 @@ static void sam2_build_hiera_graph(struct ggml_context* ctx,
     const auto& hiera = model.hiera;
 
     // ── PatchEmbed: Conv2d(3->E, k=7, s=4, p=3) ──────────────────────────
-    auto* x = ggml_conv_2d(ctx, hiera.patch_embed_w, input, 4, 4, 3, 3, 1, 1);
+    auto* x = sam3_conv_2d(ctx, hiera.patch_embed_w, input, 4, 4, 3, 3, 1, 1);
     // Conv2d output is [OW, OH, E, 1] in ggml layout.
     // Add bias: reshape bias to [1, 1, E, 1] for conv2d output layout.
     x = ggml_add(ctx, x, ggml_reshape_4d(ctx, hiera.patch_embed_b, 1, 1,
@@ -4625,7 +4654,7 @@ static void sam2_build_fpn_neck_graph(struct ggml_context* ctx,
         int conv_idx = 3 - i;
         // Permute [C, W, H, 1] -> [W, H, C, 1] for conv
         auto* inp = ggml_cont(ctx, ggml_permute(ctx, stage_outs[i], 2, 0, 1, 3));
-        auto* conv_out = ggml_conv_2d_sk_p0(ctx, model.fpn_neck.levels[conv_idx].conv_w, inp);
+        auto* conv_out = sam3_conv_2d_sk_p0(ctx, model.fpn_neck.levels[conv_idx].conv_w, inp);
         // Add bias
         auto* bias = ggml_reshape_3d(ctx, model.fpn_neck.levels[conv_idx].conv_b, 1, 1,
                                       model.fpn_neck.levels[conv_idx].conv_b->ne[0]);
@@ -4818,10 +4847,10 @@ static struct ggml_tensor* edgetam_repvit_block_forward(struct ggml_context* ctx
         // Global average pool: [W, H, C, 1] → [1, 1, C, 1]
         auto* pooled = ggml_pool_2d(ctx, x, GGML_OP_POOL_AVG, W, H, W, H, 0, 0);
         // SE operates on tiny [1,1,C,1] — keep using ggml_conv_2d (overhead negligible)
-        auto* se = ggml_conv_2d(ctx, blk.se_fc1_w, pooled, 1, 1, 0, 0, 1, 1);
+        auto* se = sam3_conv_2d(ctx, blk.se_fc1_w, pooled, 1, 1, 0, 0, 1, 1);
         se = edgetam_conv2d_bias(ctx, se, blk.se_fc1_b);
         se = ggml_relu(ctx, se);
-        se = ggml_conv_2d(ctx, blk.se_fc2_w, se, 1, 1, 0, 0, 1, 1);
+        se = sam3_conv_2d(ctx, blk.se_fc2_w, se, 1, 1, 0, 0, 1, 1);
         se = edgetam_conv2d_bias(ctx, se, blk.se_fc2_b);
         se = ggml_sigmoid(ctx, se);
         x = ggml_mul(ctx, x, se);
@@ -4873,10 +4902,10 @@ static void edgetam_build_repvit_graph(struct ggml_context* ctx,
 
     // Stem: conv1 (3→24, k=3, s=2, p=1) + GELU, conv2 (24→48, k=3, s=2, p=1), NO GELU
     // Use ggml_conv_2d_direct to avoid im2col + cont overhead (single Metal kernel)
-    auto* x = ggml_conv_2d(ctx, repvit.stem_conv1_w, input, 2, 2, 1, 1, 1, 1);
+    auto* x = sam3_conv_2d(ctx, repvit.stem_conv1_w, input, 2, 2, 1, 1, 1, 1);
     x = edgetam_conv2d_bias(ctx, x, repvit.stem_conv1_b);
     x = ggml_gelu(ctx, x);
-    x = ggml_conv_2d(ctx, repvit.stem_conv2_w, x, 2, 2, 1, 1, 1, 1);
+    x = sam3_conv_2d(ctx, repvit.stem_conv2_w, x, 2, 2, 1, 1, 1, 1);
     x = edgetam_conv2d_bias(ctx, x, repvit.stem_conv2_b);
     // No GELU after stem conv2
 
@@ -5262,10 +5291,10 @@ bool sam3_profile_edgetam_encode(const sam3_model& model,
         ggml_set_input(inp);
 
         const auto& repvit = model.repvit;
-        auto* x = ggml_conv_2d(ctx0, repvit.stem_conv1_w, inp, 2, 2, 1, 1, 1, 1);
+        auto* x = sam3_conv_2d(ctx0, repvit.stem_conv1_w, inp, 2, 2, 1, 1, 1, 1);
         x = edgetam_conv2d_bias(ctx0, x, repvit.stem_conv1_b);
         x = ggml_gelu(ctx0, x);
-        x = ggml_conv_2d(ctx0, repvit.stem_conv2_w, x, 2, 2, 1, 1, 1, 1);
+        x = sam3_conv_2d(ctx0, repvit.stem_conv2_w, x, 2, 2, 1, 1, 1, 1);
         x = edgetam_conv2d_bias(ctx0, x, repvit.stem_conv2_b);
 
         ggml_set_name(x, "stem_out");
@@ -6767,7 +6796,7 @@ static struct ggml_tensor * sam3_build_vit_prefix_stage_from_input(struct ggml_c
         }
 
         case SAM3_VIT_PREFIX_STAGE_PATCH_EMBED: {
-            struct ggml_tensor * x = ggml_conv_2d_sk_p0(ctx, model.vit.patch_embed_w, input);
+            struct ggml_tensor * x = sam3_conv_2d_sk_p0(ctx, model.vit.patch_embed_w, input);
             return ggml_cont(ctx, ggml_permute(ctx, x, 1, 2, 0, 3));
         }
 
@@ -8911,7 +8940,7 @@ static struct ggml_tensor* sam3_pixel_decoder(
     auto* fpn1 = ggml_cont(ctx, ggml_permute(ctx, fpn_feats[1], 2, 0, 1, 3));  // [144, 144, D, B]
     prev = ggml_add(ctx, fpn1, prev);                                          // merged
     // Conv 3x3 on the MERGED result (not individual FPN feat)
-    prev = ggml_conv_2d_s1_ph(ctx, seg.up_conv_w[0], prev);
+    prev = sam3_conv_2d_s1_ph(ctx, seg.up_conv_w[0], prev);
     {
         auto* b3d = ggml_reshape_3d(ctx, seg.up_conv_b[0], 1, 1, seg.up_conv_b[0]->ne[0]);
         prev = ggml_add(ctx, prev, ggml_repeat(ctx, b3d, prev));
@@ -8932,7 +8961,7 @@ static struct ggml_tensor* sam3_pixel_decoder(
     auto* fpn0 = ggml_cont(ctx, ggml_permute(ctx, fpn_feats[0], 2, 0, 1, 3));  // [288, 288, D, B]
     prev = ggml_add(ctx, fpn0, prev);                                          // merged
     // Conv 3x3 on the MERGED result
-    prev = ggml_conv_2d_s1_ph(ctx, seg.up_conv_w[1], prev);
+    prev = sam3_conv_2d_s1_ph(ctx, seg.up_conv_w[1], prev);
     {
         auto* b3d = ggml_reshape_3d(ctx, seg.up_conv_b[1], 1, 1, seg.up_conv_b[1]->ne[0]);
         prev = ggml_add(ctx, prev, ggml_repeat(ctx, b3d, prev));
@@ -9025,7 +9054,7 @@ static struct ggml_tensor* sam3_build_seg_head_graph(
 
     // Instance segmentation head (Conv1x1)
     auto* pf_conv = ggml_cont(ctx, ggml_permute(ctx, pixel_feats, 2, 0, 1, 3));
-    pf_conv = ggml_conv_2d_sk_p0(ctx, tensors.at("seg.instance_seg_head.weight"), pf_conv);
+    pf_conv = sam3_conv_2d_sk_p0(ctx, tensors.at("seg.instance_seg_head.weight"), pf_conv);
     {
         auto* b3d = ggml_reshape_3d(ctx, tensors.at("seg.instance_seg_head.bias"),
                                     1, 1, tensors.at("seg.instance_seg_head.bias")->ne[0]);
@@ -10516,7 +10545,7 @@ static sam3_dec_result sam3_build_sam_dec_graph(
     up1 = ggml_add(ctx, up1, ggml_reshape_4d(ctx, dec.up1_b, 1, 1, ggml_nelements(dec.up1_b), 1));
 
     auto* fs1 = ggml_cont(ctx, ggml_permute(ctx, feat_s1, 2, 0, 1, 3));
-    auto* hs1 = ggml_conv_2d_sk_p0(ctx, dec.conv_s1_w, fs1);             // [W, H, 64, B]
+    auto* hs1 = sam3_conv_2d_sk_p0(ctx, dec.conv_s1_w, fs1);             // [W, H, 64, B]
     hs1 = ggml_add(ctx, hs1, ggml_reshape_4d(ctx, dec.conv_s1_b, 1, 1, 64, 1));
     ggml_set_name(hs1, "sam_dec_feat_s1_proj");
 
@@ -10536,7 +10565,7 @@ static sam3_dec_result sam3_build_sam_dec_graph(
 
     // conv_s0: 1x1 conv on feat_s0 (256→32). feat_s0 is [C, W, H, B] — permute for conv.
     auto* fs0 = ggml_cont(ctx, ggml_permute(ctx, feat_s0, 2, 0, 1, 3));  // [W, H, C, B]
-    auto* hs0 = ggml_conv_2d_sk_p0(ctx, dec.conv_s0_w, fs0);             // [W, H, 32, B]
+    auto* hs0 = sam3_conv_2d_sk_p0(ctx, dec.conv_s0_w, fs0);             // [W, H, 32, B]
     hs0 = ggml_add(ctx, hs0, ggml_reshape_4d(ctx, dec.conv_s0_b, 1, 1, 32, 1));
     ggml_set_name(hs0, "sam_dec_feat_s0_proj");
 
@@ -11318,14 +11347,14 @@ static bool sam3_encode_memory(
     auto* ds = mask_in;
     for (int s = 0; s < 4; ++s) {
         int out_ch = (int)model.mem_enc.ds_conv_w[s]->ne[3];
-        ds = ggml_conv_2d(ctx0, model.mem_enc.ds_conv_w[s], ds, 2, 2, 1, 1, 1, 1);
+        ds = sam3_conv_2d(ctx0, model.mem_enc.ds_conv_w[s], ds, 2, 2, 1, 1, 1, 1);
         ds = ggml_add(ctx0, ds, ggml_reshape_4d(ctx0, model.mem_enc.ds_conv_b[s], 1, 1, out_ch, 1));
         ds = ggml_cont(ctx0, ggml_permute(ctx0, ds, 1, 2, 0, 3));  // conv→internal (ne[0]=channel)
         ds = sam3_layer_norm_2d(ctx0, ds, model.mem_enc.ds_norm_w[s], model.mem_enc.ds_norm_b[s]);
         ds = ggml_gelu(ctx0, ds);
         ds = ggml_cont(ctx0, ggml_permute(ctx0, ds, 2, 0, 1, 3));  // internal→conv
     }
-    ds = ggml_conv_2d(ctx0, model.mem_enc.ds_conv_w[4], ds, 1, 1, 0, 0, 1, 1);
+    ds = sam3_conv_2d(ctx0, model.mem_enc.ds_conv_w[4], ds, 1, 1, 0, 0, 1, 1);
     ds = ggml_add(ctx0, ds, ggml_reshape_4d(ctx0, model.mem_enc.ds_conv_b[4], 1, 1, D, 1));
     ds = ggml_cont(ctx0, ggml_permute(ctx0, ds, 1, 2, 0, 3));  // conv→internal [D, ...]
 
@@ -11335,7 +11364,7 @@ static bool sam3_encode_memory(
     ggml_set_name(pix_in_raw, "mem_pix_feat");
     ggml_set_input(pix_in_raw);
     auto* pix_in = ggml_cont(ctx0, ggml_permute(ctx0, pix_in_raw, 2, 0, 1, 3));
-    auto* pix = ggml_conv_2d(ctx0, model.mem_enc.pix_proj_w, pix_in, 1, 1, 0, 0, 1, 1);
+    auto* pix = sam3_conv_2d(ctx0, model.mem_enc.pix_proj_w, pix_in, 1, 1, 0, 0, 1, 1);
     pix = ggml_add(ctx0, pix, ggml_reshape_4d(ctx0, model.mem_enc.pix_proj_b, 1, 1, D, 1));
     pix = ggml_cont(ctx0, ggml_permute(ctx0, pix, 1, 2, 0, 3));
 
@@ -11349,7 +11378,7 @@ static bool sam3_encode_memory(
                                      model.mem_enc.fuser_fc2_w[i], model.mem_enc.fuser_fc2_b[i],
                                      model.mem_enc.fuser_gamma[i]);
     auto* fused_out = ggml_cont(ctx0, ggml_permute(ctx0, fused, 2, 0, 1, 3));
-    auto* mo = ggml_conv_2d(ctx0, model.mem_enc.out_proj_w, fused_out, 1, 1, 0, 0, 1, 1);
+    auto* mo = sam3_conv_2d(ctx0, model.mem_enc.out_proj_w, fused_out, 1, 1, 0, 0, 1, 1);
     mo = ggml_add(ctx0, mo, ggml_reshape_4d(ctx0, model.mem_enc.out_proj_b, 1, 1, MD, 1));
     mo = ggml_cont(ctx0, ggml_permute(ctx0, mo, 1, 2, 0, 3));
     ggml_set_name(mo, "mem_out");
@@ -13554,7 +13583,7 @@ static bool sam3_test_dump_phase7_mem_slot_current(
     auto* ds = mask_in;
     for (int s = 0; s < 4; ++s) {
         int out_ch = (int)model.mem_enc.ds_conv_w[s]->ne[3];
-        ds = ggml_conv_2d(ctx0, model.mem_enc.ds_conv_w[s], ds, 2, 2, 1, 1, 1, 1);
+        ds = sam3_conv_2d(ctx0, model.mem_enc.ds_conv_w[s], ds, 2, 2, 1, 1, 1, 1);
         ds = ggml_add(ctx0, ds, ggml_reshape_4d(ctx0, model.mem_enc.ds_conv_b[s], 1, 1, out_ch, 1));
         ds = ggml_cont(ctx0, ggml_permute(ctx0, ds, 1, 2, 0, 3));  // conv→internal
         ds = sam3_layer_norm_2d(ctx0, ds, model.mem_enc.ds_norm_w[s], model.mem_enc.ds_norm_b[s]);
@@ -13562,13 +13591,13 @@ static bool sam3_test_dump_phase7_mem_slot_current(
         ds = ggml_cont(ctx0, ggml_permute(ctx0, ds, 2, 0, 1, 3));  // internal→conv
     }
     // Final 1×1 conv: channels → D=256
-    ds = ggml_conv_2d(ctx0, model.mem_enc.ds_conv_w[4], ds, 1, 1, 0, 0, 1, 1);
+    ds = sam3_conv_2d(ctx0, model.mem_enc.ds_conv_w[4], ds, 1, 1, 0, 0, 1, 1);
     ds = ggml_add(ctx0, ds, ggml_reshape_4d(ctx0, model.mem_enc.ds_conv_b[4], 1, 1, D, 1));
     ds = ggml_cont(ctx0, ggml_permute(ctx0, ds, 1, 2, 0, 3));  // conv→internal [D, ...]
 
     // ── Pixel feature projection ──
     auto* neck2_whcb = ggml_cont(ctx0, ggml_permute(ctx0, neck2, 2, 0, 1, 3));
-    auto* pix = ggml_conv_2d(ctx0, model.mem_enc.pix_proj_w, neck2_whcb, 1, 1, 0, 0, 1, 1);
+    auto* pix = sam3_conv_2d(ctx0, model.mem_enc.pix_proj_w, neck2_whcb, 1, 1, 0, 0, 1, 1);
     pix = ggml_add(ctx0, pix, ggml_reshape_4d(ctx0, model.mem_enc.pix_proj_b, 1, 1, D, 1));
     pix = ggml_cont(ctx0, ggml_permute(ctx0, pix, 1, 2, 0, 3));
     sam3_name_tensorf(pix, "phase7_mem%d_pix_proj", slot_idx);
@@ -13599,7 +13628,7 @@ static bool sam3_test_dump_phase7_mem_slot_current(
 
     // ── Output projection ──
     auto* h_whcb = ggml_cont(ctx0, ggml_permute(ctx0, h, 2, 0, 1, 3));
-    auto* mo = ggml_conv_2d(ctx0, model.mem_enc.out_proj_w, h_whcb, 1, 1, 0, 0, 1, 1);
+    auto* mo = sam3_conv_2d(ctx0, model.mem_enc.out_proj_w, h_whcb, 1, 1, 0, 0, 1, 1);
     mo = ggml_add(ctx0, mo, ggml_reshape_4d(ctx0, model.mem_enc.out_proj_b, 1, 1, MD, 1));
     mo = ggml_cont(ctx0, ggml_permute(ctx0, mo, 1, 2, 0, 3));
     sam3_name_tensorf(mo, "phase7_mem%d_output", slot_idx);
