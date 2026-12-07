@@ -46,9 +46,13 @@
 #include <sys/stat.h>
 #ifdef _WIN32
 #include <direct.h>
+#include <io.h>
 #include <process.h>
 #define mkdir(path, mode) _mkdir(path)
 #define unlink _unlink
+#ifndef S_ISREG
+#define S_ISREG(m) (((m) & S_IFMT) == S_IFREG)
+#endif
 #else
 #include <unistd.h>
 #endif
@@ -359,7 +363,7 @@ struct slot_lock {
 };
 
 static void png_write_cb(void * ctx, void * data, int size) {
-    fwrite(data, 1, (size_t) size, (FILE *) ctx);
+    ((std::string *) ctx)->append((const char *) data, (size_t) size);
 }
 
 // ── main ──────────────────────────────────────────────────────────────────
@@ -1127,21 +1131,10 @@ int main(int argc, char ** argv) {
                             "application/json");
             return;
         }
-        FILE * f = tmpfile();
-        if (!f) {
-            res.status = 500;
-            res.set_content(json{{"error", "tmpfile failed"}}.dump(),
-                            "application/json");
-            return;
-        }
-        stbi_write_png_to_func(png_write_cb, f, img.width, img.height, 3,
+        std::string png;
+        stbi_write_png_to_func(png_write_cb, &png, img.width, img.height, 3,
                                img.data.data(), img.width * 3);
-        long size = ftell(f);
-        fseek(f, 0, SEEK_SET);
-        std::vector<char> png((size_t) size);
-        fread(png.data(), 1, (size_t) size, f);
-        fclose(f);
-        res.set_content(png.data(), (size_t) size, "image/png");
+        res.set_content(png, "image/png");
     });
 
     // ── /video/track (background job) ──

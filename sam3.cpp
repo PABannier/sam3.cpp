@@ -23,10 +23,15 @@
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 
 #ifdef _WIN32
-#include <direct.h>
-#include <io.h>
+#define WIN32_LEAN_AND_MEAN   // no <rpcndr.h>: it #defines `hyper` (and more) as keywords
+#define NOMINMAX              // keep std::min / std::max usable
 #include <windows.h>
+#include <direct.h>
+#include <fcntl.h>
+#include <io.h>
+#include <cstdint>
 #define mkdir(path, mode) _mkdir(path)
+typedef intptr_t sam3_pid_t;  // holds a process HANDLE
 #else
 #include <fcntl.h>
 #include <spawn.h>
@@ -34,6 +39,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 extern char ** environ;
+typedef pid_t sam3_pid_t;
 #endif
 
 /* C++ standard library */
@@ -10708,13 +10714,13 @@ static sam3_dec_result sam3_build_sam_dec_graph(
         tok = ggml_cont(ctx, tok);  // [D, 1, 1]
 
         // MLP: 3 layers, 256→256→256→32, ReLU on first two
-        auto* hyper = sam3_mlp_forward(ctx, tok,
+        auto* hyper_out = sam3_mlp_forward(ctx, tok,
                                        dec.hyper_w[m], dec.hyper_b[m], 3);
         // hyper: [32, 1, 1]
 
         // Dot product: hyper^T @ up_flat → [1, 288*288, 1]
         // Use mul_mat: up_flat^T [288*288, 32] @ hyper [32, 1] → [288*288, 1, 1]
-        auto* mask = ggml_mul_mat(ctx, up_flat, hyper);  // [288*288, 1, 1]
+        auto* mask = ggml_mul_mat(ctx, up_flat, hyper_out);  // [288*288, 1, 1]
         mask_list[m] = mask;
     }
 
@@ -12079,12 +12085,12 @@ bool sam3_save_mask(const sam3_mask& mask, const std::string& path) {
 //            quoting (only '"' and trailing '\' need escaping); the C
 //            runtime re-parses the string back into argv, cmd.exe is never
 //            involved.
-static FILE * sam3_spawn_read(const std::vector<std::string> & argv, pid_t & pid);
+static FILE * sam3_spawn_read(const std::vector<std::string> & argv, sam3_pid_t & pid);
 
-static int sam3_spawn_close(FILE * fp, pid_t pid);
+static int sam3_spawn_close(FILE * fp, sam3_pid_t pid);
 
 #ifndef _WIN32
-static FILE * sam3_spawn_read(const std::vector<std::string> & argv, pid_t & pid) {
+static FILE * sam3_spawn_read(const std::vector<std::string> & argv, sam3_pid_t & pid) {
     pid = 0;
     int fds[2];
     if (pipe(fds) != 0) {
@@ -12124,7 +12130,7 @@ static FILE * sam3_spawn_read(const std::vector<std::string> & argv, pid_t & pid
     return fdopen(fds[0], "r");
 }
 
-static int sam3_spawn_close(FILE * fp, pid_t pid) {
+static int sam3_spawn_close(FILE * fp, sam3_pid_t pid) {
     const int rc = fclose(fp);
     if (pid > 0) {
         int status = 0;
@@ -12158,7 +12164,7 @@ static std::string sam3_win_quote_arg(const std::string & a) {
     return out;
 }
 
-static FILE * sam3_spawn_read(const std::vector<std::string> & argv, pid_t & pid) {
+static FILE * sam3_spawn_read(const std::vector<std::string> & argv, sam3_pid_t & pid) {
     pid = 0;
 
     std::string cmdline;
@@ -12200,7 +12206,7 @@ static FILE * sam3_spawn_read(const std::vector<std::string> & argv, pid_t & pid
     CloseHandle(wr);
     if (devnull != INVALID_HANDLE_VALUE) CloseHandle(devnull);
     CloseHandle(pi.hThread);
-    pid = (pid_t)(intptr_t) pi.hProcess;
+    pid = (sam3_pid_t)(intptr_t) pi.hProcess;
 
     int fd = _open_osfhandle((intptr_t) rd, _O_RDONLY);
     if (fd < 0) {
@@ -12210,7 +12216,7 @@ static FILE * sam3_spawn_read(const std::vector<std::string> & argv, pid_t & pid
     return _fdopen(fd, "rb");
 }
 
-static int sam3_spawn_close(FILE * fp, pid_t pid) {
+static int sam3_spawn_close(FILE * fp, sam3_pid_t pid) {
     const int rc = fclose(fp);
     if (pid > 0) {
         HANDLE h = (HANDLE)(intptr_t) pid;
@@ -12235,7 +12241,7 @@ sam3_image sam3_decode_video_frame(const std::string& video_path, int frame_inde
         "-show_entries", "stream=width,height", "-of", "csv=p=0",
         video_path,
     };
-    pid_t pid = 0;
+    sam3_pid_t pid = 0;
     FILE* fp = sam3_spawn_read(info_argv, pid);
     if (!fp) return img;
     int w = 0, h = 0;
@@ -12271,7 +12277,7 @@ sam3_image sam3_decode_video_frame(const std::string& video_path, int frame_inde
 
 struct sam3_video_decoder {
     FILE * pipe = nullptr;
-    pid_t child_pid = 0;
+    sam3_pid_t child_pid = 0;
     int width  = 0;
     int height = 0;
     std::vector<uint8_t> buf;
@@ -12284,7 +12290,7 @@ sam3_video_decoder * sam3_video_decoder_open(const std::string& video_path, int 
         "ffmpeg", "-nostdin", "-loglevel", "error", "-i", video_path,
         "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
     };
-    pid_t pid = 0;
+    sam3_pid_t pid = 0;
     FILE* fp = sam3_spawn_read(argv, pid);
     if (!fp) return nullptr;
 
@@ -12330,7 +12336,7 @@ sam3_video_info sam3_get_video_info(const std::string& video_path) {
         "-show_entries", "stream=width,height,r_frame_rate,nb_frames",
         "-of", "csv=p=0", video_path,
     };
-    pid_t pid = 0;
+    sam3_pid_t pid = 0;
     FILE* fp = sam3_spawn_read(argv, pid);
     if (!fp) return info;
 
