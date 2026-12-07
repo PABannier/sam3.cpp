@@ -1194,6 +1194,16 @@ int main(int argc, char ** argv) {
             }
             if (!tracker) throw std::runtime_error("failed to create tracker");
 
+            // Frame 0 is a tracked frame like any other: with a text prompt,
+            // run PCS on it now (state is already encoded) so detections start
+            // at frame 0 rather than frame 1. This also advances frame_index to
+            // 1, so the PVS instances below are registered on frame 0 as
+            // sam3_tracker_add_instance expects.
+            sam3_result res0;
+            if (!visual_only && !body.value("text_prompt", "").empty()) {
+                res0 = sam3_track_frame_encoded(*tracker, *sl->s->state, *model);
+            }
+
             std::vector<int> inst_ids;
             for (const auto & ip : j->inst_params) {
                 int inst_id = sam3_tracker_add_instance(*tracker, *sl->s->state, *model, ip);
@@ -1202,7 +1212,7 @@ int main(int argc, char ** argv) {
             }
 
             json frames = json::array();
-            json dets0 = json::array();
+            json dets0 = detections_to_json(res0);
             for (size_t k = 0; k < j->inst_params.size(); ++k) {
                 sam3_result res0 = sam3_segment_pvs(*sl->s->state, *model, j->inst_params[k]);
                 if (res0.detections.empty()) continue;
