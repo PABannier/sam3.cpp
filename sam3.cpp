@@ -23,17 +23,23 @@
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 
 #ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN   // no <rpcndr.h>: it #defines `hyper` (and more) as keywords
+#define NOMINMAX              // keep std::min / std::max usable
+#include <windows.h>
 #include <direct.h>
+#include <fcntl.h>
 #include <io.h>
-#define popen  _popen
-#define pclose _pclose
+#include <cstdint>
 #define mkdir(path, mode) _mkdir(path)
-#define SAM3_NULL_DEV   "NUL"
-#define SAM3_POPEN_READ "rb"
+typedef intptr_t sam3_pid_t;  // holds a process HANDLE
 #else
+#include <fcntl.h>
+#include <spawn.h>
 #include <sys/stat.h>
-#define SAM3_NULL_DEV   "/dev/null"
-#define SAM3_POPEN_READ "r"
+#include <sys/wait.h>
+#include <unistd.h>
+extern char ** environ;
+typedef pid_t sam3_pid_t;
 #endif
 
 /* C++ standard library */
@@ -45,6 +51,7 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -879,6 +886,14 @@ struct sam3_model {
     struct ggml_tensor* obj_ptr_proj_b[3]  = {};
     struct ggml_tensor* no_obj_ptr         = nullptr;
     struct ggml_tensor* obj_ptr_tpos_w     = nullptr;
+
+    // Serializes backend compute across states/slots/sessions: ggml
+    // backends are not safe for concurrent graph_compute from two threads
+    // (CPU reuses one work_data buffer, Metal/CUDA share command queues).
+    // Every graph execution goes through sam3_graph_compute(), which takes
+    // this lock, so stages from different sam3_state objects can interleave
+    // safely while the backend itself stays single-threaded.
+    mutable std::mutex compute_mtx;
     struct ggml_tensor* obj_ptr_tpos_b     = nullptr;
 
     // standalone tracker/SAM2 top-level tensors
@@ -999,8 +1014,9 @@ static int sam3_eff_feat_size(const sam3_state& s, const sam3_hparams& hp) {
 ** Internal Helper Declarations
 *****************************************************************************/
 
-// graph execution
-static bool sam3_graph_compute(ggml_backend_t backend, struct ggml_cgraph* graph, int n_threads);
+// graph execution: locks model.compute_mtx around the backend call — ggml
+// backends are not safe for concurrent compute (see sam3_model::compute_mtx).
+static bool sam3_graph_compute(ggml_backend_t backend, struct ggml_cgraph* graph, int n_threads, std::mutex& compute_mtx);
 
 // ggml building blocks
 static struct ggml_tensor* sam3_layer_norm(struct ggml_context* ctx,
@@ -1020,7 +1036,8 @@ static bool sam3_copy_tensor_to_f32(struct ggml_tensor * t,
 ** Internal Helper Implementations
 *****************************************************************************/
 
-static bool sam3_graph_compute(ggml_backend_t backend, struct ggml_cgraph* graph, int n_threads) {
+static bool sam3_graph_compute(ggml_backend_t backend, struct ggml_cgraph* graph, int n_threads, std::mutex& compute_mtx) {
+    std::lock_guard<std::mutex> lock(compute_mtx);
     if (ggml_backend_is_cpu(backend)) {
         ggml_backend_cpu_set_n_threads(backend, n_threads);
     }
@@ -3293,7 +3310,7 @@ std::shared_ptr<sam3_model> sam3_load_model(const sam3_params& params) {
 #ifdef GGML_USE_CUDA
     if (params.use_gpu) {
         fprintf(stderr, "%s: using CUDA backend\n", __func__);
-        model->backend = ggml_backend_cuda_init(0); // device 0
+        model->backend = ggml_backend_cuda_init(params.gpu_device);
     }
 #endif
 #ifdef GGML_USE_METAL
@@ -5073,7 +5090,7 @@ static bool edgetam_encode_image(sam3_state& state,
     ggml_backend_tensor_set(inp, img_data.data(), 0, img_data.size() * sizeof(float));
 
     // Compute
-    if (!sam3_graph_compute(model.backend, graph, state.n_threads)) {
+    if (!sam3_graph_compute(model.backend, graph, state.n_threads, model.compute_mtx)) {
         fprintf(stderr, "%s: graph compute failed\n", __func__);
         return false;
     }
@@ -5203,6 +5220,7 @@ static std::map<std::string, int> sam3_profile_op_counts(struct ggml_cgraph* gra
 // output_buffers: filled with read-back data (parallel to output_tensors).
 static sam3_profile_subgraph_result sam3_profile_run_subgraph(
         ggml_backend_t backend,
+        std::mutex& compute_mtx,
         struct ggml_cgraph* graph,
         struct ggml_tensor* input_tensor,
         const float* input_data,
@@ -5225,7 +5243,7 @@ static sam3_profile_subgraph_result sam3_profile_run_subgraph(
     // Warm up
     for (int i = 0; i < n_warmup; ++i) {
         ggml_backend_tensor_set(input_tensor, input_data, 0, input_bytes);
-        sam3_graph_compute(backend, graph, n_threads);
+        sam3_graph_compute(backend, graph, n_threads, compute_mtx);
     }
 
     // Timed runs
@@ -5233,7 +5251,7 @@ static sam3_profile_subgraph_result sam3_profile_run_subgraph(
     for (int i = 0; i < n_iter; ++i) {
         ggml_backend_tensor_set(input_tensor, input_data, 0, input_bytes);
         auto t0 = std::chrono::high_resolution_clock::now();
-        sam3_graph_compute(backend, graph, n_threads);
+        sam3_graph_compute(backend, graph, n_threads, compute_mtx);
         auto t1 = std::chrono::high_resolution_clock::now();
         total_us += std::chrono::duration<double, std::micro>(t1 - t0).count();
     }
@@ -5324,7 +5342,7 @@ bool sam3_profile_edgetam_encode(const sam3_model& model,
         }
 
         // Time it (no outputs needed from full graph)
-        auto r = sam3_profile_run_subgraph(model.backend, graph, inp,
+        auto r = sam3_profile_run_subgraph(model.backend, model.compute_mtx, graph, inp,
                                             img_data.data(), img_data.size() * sizeof(float),
                                             n_threads, n_warmup, n_iter);
         if (r.ok) {
@@ -5375,7 +5393,7 @@ bool sam3_profile_edgetam_encode(const sam3_model& model,
         ggml_build_forward_expand(graph, x);
 
         std::vector<std::vector<float>> out_bufs;
-        auto r = sam3_profile_run_subgraph(model.backend, graph, inp,
+        auto r = sam3_profile_run_subgraph(model.backend, model.compute_mtx, graph, inp,
                                             cur_data.data(), cur_data.size() * sizeof(float),
                                             n_threads, n_warmup, n_iter,
                                             {x}, &out_bufs);
@@ -5434,7 +5452,7 @@ bool sam3_profile_edgetam_encode(const sam3_model& model,
         ggml_build_forward_expand(graph, x);
 
         std::vector<std::vector<float>> out_bufs;
-        auto r = sam3_profile_run_subgraph(model.backend, graph, inp,
+        auto r = sam3_profile_run_subgraph(model.backend, model.compute_mtx, graph, inp,
                                             cur_data.data(), cur_data.size() * sizeof(float),
                                             n_threads, n_warmup, n_iter,
                                             {x}, &out_bufs);
@@ -5510,7 +5528,7 @@ bool sam3_profile_edgetam_encode(const sam3_model& model,
                 ggml_backend_tensor_set(stage_inputs[j], stage_data[j].data(), 0,
                                          stage_data[j].size() * sizeof(float));
             }
-            sam3_graph_compute(model.backend, graph, n_threads);
+            sam3_graph_compute(model.backend, graph, n_threads, model.compute_mtx);
         }
 
         // Timed runs
@@ -5521,7 +5539,7 @@ bool sam3_profile_edgetam_encode(const sam3_model& model,
                                          stage_data[j].size() * sizeof(float));
             }
             auto t0 = std::chrono::high_resolution_clock::now();
-            sam3_graph_compute(model.backend, graph, n_threads);
+            sam3_graph_compute(model.backend, graph, n_threads, model.compute_mtx);
             auto t1 = std::chrono::high_resolution_clock::now();
             total_us += std::chrono::duration<double, std::micro>(t1 - t0).count();
         }
@@ -5884,7 +5902,7 @@ static bool edgetam_perceiver_forward(
         ggml_backend_tensor_set(pos_in, mem_pos.data(), 0,
                                 D * HW * sizeof(float));
 
-        if (!sam3_graph_compute(model.backend, graph, 4)) {
+        if (!sam3_graph_compute(model.backend, graph, 4, model.compute_mtx)) {
             fprintf(stderr, "%s: 1D graph compute failed\n", __func__);
             return false;
         }
@@ -5951,7 +5969,7 @@ static bool edgetam_perceiver_forward(
         ggml_backend_tensor_set(lat_in, latents_2d_data.data(), 0,
                                 D * N_2d * sizeof(float));
 
-        if (!sam3_graph_compute(model.backend, graph, 4)) {
+        if (!sam3_graph_compute(model.backend, graph, 4, model.compute_mtx)) {
             fprintf(stderr, "%s: 2D graph compute failed\n", __func__);
             return false;
         }
@@ -6066,7 +6084,7 @@ static bool sam2_encode_image_hiera(sam3_state& state,
     }
 
     // Compute
-    if (!sam3_graph_compute(model.backend, graph, state.n_threads)) {
+    if (!sam3_graph_compute(model.backend, graph, state.n_threads, model.compute_mtx)) {
         return false;
     }
 
@@ -6244,7 +6262,7 @@ bool sam3_encode_image(sam3_state& state,
 #if SAM3_LOG_LEVEL >= 1
         auto t0 = std::chrono::high_resolution_clock::now();
 #endif
-        if (!sam3_graph_compute(model.backend, graph, state.n_threads)) {
+        if (!sam3_graph_compute(model.backend, graph, state.n_threads, model.compute_mtx)) {
             return false;
         }
 #if SAM3_LOG_LEVEL >= 1
@@ -6422,7 +6440,7 @@ bool sam3_encode_vit_from_preprocessed_selective(sam3_state                    &
 
     const size_t data_bytes = (size_t) 3 * img_size * img_size * sizeof(float);
     ggml_backend_tensor_set(inp, chw_data, 0, data_bytes);
-    if (!sam3_graph_compute(model.backend, graph, state.n_threads)) {
+    if (!sam3_graph_compute(model.backend, graph, state.n_threads, model.compute_mtx)) {
         ggml_gallocr_free(galloc);
         ggml_free(ctx0);
         return false;
@@ -6512,7 +6530,7 @@ bool sam3_test_run_vit_block0_input(const sam3_model   & model,
 
     const size_t input_bytes = (size_t) 3 * img_size * img_size * sizeof(float);
     ggml_backend_tensor_set(input, chw_data, 0, input_bytes);
-    sam3_graph_compute(model.backend, graph, n_threads);
+    sam3_graph_compute(model.backend, graph, n_threads, model.compute_mtx);
 
     for (int i = 0; i < 4; ++i) {
         output_ne[i] = output->ne[i];
@@ -6624,7 +6642,7 @@ bool sam3_test_run_vit_prefix_stage(const sam3_model         & model,
     } else {
         ggml_backend_tensor_set(input, input_data, 0, (size_t) ggml_nbytes(input));
     }
-    sam3_graph_compute(model.backend, graph, n_threads);
+    sam3_graph_compute(model.backend, graph, n_threads, model.compute_mtx);
 
     for (int i = 0; i < 4; ++i) {
         output_ne[i] = output->ne[i];
@@ -7107,7 +7125,7 @@ bool sam3_test_run_vit_block_stage(const sam3_model        & model,
 
     const size_t input_bytes = (size_t) ne[0] * (size_t) ne[1] * (size_t) ne[2] * (size_t) ne[3] * sizeof(float);
     ggml_backend_tensor_set(input, input_data, 0, input_bytes);
-    sam3_graph_compute(model.backend, graph, n_threads);
+    sam3_graph_compute(model.backend, graph, n_threads, model.compute_mtx);
 
     for (int i = 0; i < 4; ++i) {
         output_ne[i] = output->ne[i];
@@ -7177,7 +7195,7 @@ bool sam3_encode_image_from_preprocessed(sam3_state& state,
 
         ggml_backend_tensor_set(inp, chw_data, 0, 3 * img_size * img_size * sizeof(float));
 
-        if (!sam3_graph_compute(model.backend, graph, state.n_threads)) {
+        if (!sam3_graph_compute(model.backend, graph, state.n_threads, model.compute_mtx)) {
             ggml_gallocr_free(galloc);
             ggml_free(ctx0);
             return false;
@@ -7317,9 +7335,7 @@ bool sam3_encode_image_from_preprocessed(sam3_state& state,
             }
         }
 
-        if (ggml_backend_is_cpu(model.backend))
-            ggml_backend_cpu_set_n_threads(model.backend, state.n_threads);
-        if (ggml_backend_graph_compute(model.backend, graph) != GGML_STATUS_SUCCESS) {
+        if (!sam3_graph_compute(model.backend, graph, state.n_threads, model.compute_mtx)) {
             ggml_gallocr_free(galloc);
             ggml_free(ctx0);
             return false;
@@ -7532,7 +7548,7 @@ bool sam3_encode_image_from_preprocessed(sam3_state& state,
     // Compute
     {
         auto t0 = std::chrono::high_resolution_clock::now();
-        if (!sam3_graph_compute(model.backend, graph, state.n_threads)) {
+        if (!sam3_graph_compute(model.backend, graph, state.n_threads, model.compute_mtx)) {
             ggml_gallocr_free(galloc);
             ggml_free(ctx0);
             return false;
@@ -9656,6 +9672,23 @@ static void sam3_remove_sprinkles(uint8_t* mask, int w, int h, int area_threshol
     }
 }
 
+// Public post-processing: fill enclosed holes and remove small foreground
+// sprinkles from a binary mask. Pass 0 to disable a stage.
+void sam3_postprocess_mask(sam3_mask & mask, int min_area, int fill_hole_area) {
+    if (mask.data.empty() || mask.width <= 0 || mask.height <= 0) {
+        return;
+    }
+    if ((int) mask.data.size() < mask.width * mask.height) {
+        return;
+    }
+    if (fill_hole_area > 0) {
+        sam3_fill_holes(mask.data.data(), mask.width, mask.height, fill_hole_area);
+    }
+    if (min_area > 0) {
+        sam3_remove_sprinkles(mask.data.data(), mask.width, mask.height, min_area);
+    }
+}
+
 // Resolve overlapping masks: higher-scoring instances take priority.
 static void sam3_resolve_overlaps(std::vector<sam3_detection>& dets) {
     if (dets.size() <= 1) return;
@@ -9901,7 +9934,7 @@ sam3_result sam3_segment_pcs(sam3_state& state,
             ggml_backend_tensor_set(causal, cm.data(), 0, L * L * sizeof(ggml_fp16_t));
         }
 
-        if (!sam3_graph_compute(model.backend, graph, state.n_threads)) {
+        if (!sam3_graph_compute(model.backend, graph, state.n_threads, model.compute_mtx)) {
             return result;
         }
         ggml_backend_tensor_get(out, text_feats_cpu.data(), 0, D * L * sizeof(float));
@@ -9949,7 +9982,7 @@ sam3_result sam3_segment_pcs(sam3_state& state,
             if (gi) ggml_backend_tensor_set(gi, geom_data.data(), 0, geom_data.size() * sizeof(float));
         }
 
-        if (!sam3_graph_compute(model.backend, graph, state.n_threads)) {
+        if (!sam3_graph_compute(model.backend, graph, state.n_threads, model.compute_mtx)) {
             return result;
         }
         ggml_backend_tensor_get(gr.geo_feats, geo_feats_cpu.data(), 0,
@@ -10004,7 +10037,7 @@ sam3_result sam3_segment_pcs(sam3_state& state,
         ggml_backend_tensor_set(prompt, combined_prompt_cpu.data(), 0, D * T * sizeof(float));
         ggml_backend_tensor_set(bias, combined_bias_cpu.data(), 0, T * sizeof(float));
 
-        if (!sam3_graph_compute(model.backend, graph, state.n_threads)) {
+        if (!sam3_graph_compute(model.backend, graph, state.n_threads, model.compute_mtx)) {
             return result;
         }
         ggml_backend_tensor_get(out, fenc_output_cpu.data(), 0, D * N_spatial * sizeof(float));
@@ -10089,7 +10122,7 @@ sam3_result sam3_segment_pcs(sam3_state& state,
             ggml_backend_tensor_set(rpbz, z.data(), 0, n * sizeof(float));
         }
 
-        if (!sam3_graph_compute(model.backend, graph, state.n_threads)) {
+        if (!sam3_graph_compute(model.backend, graph, state.n_threads, model.compute_mtx)) {
             return result;
         }
 
@@ -10183,7 +10216,7 @@ sam3_result sam3_segment_pcs(sam3_state& state,
         ggml_backend_tensor_set(txt, combined_prompt_cpu.data(), 0, D * T * sizeof(float));
         ggml_backend_tensor_set(tab, combined_bias_cpu.data(), 0, T * sizeof(float));
 
-        if (!sam3_graph_compute(model.backend, graph, state.n_threads)) {
+        if (!sam3_graph_compute(model.backend, graph, state.n_threads, model.compute_mtx)) {
             return result;
         }
         ggml_backend_tensor_get(out, all_masks.data(), 0, all_masks.size() * sizeof(float));
@@ -10681,13 +10714,13 @@ static sam3_dec_result sam3_build_sam_dec_graph(
         tok = ggml_cont(ctx, tok);  // [D, 1, 1]
 
         // MLP: 3 layers, 256→256→256→32, ReLU on first two
-        auto* hyper = sam3_mlp_forward(ctx, tok,
+        auto* hyper_out = sam3_mlp_forward(ctx, tok,
                                        dec.hyper_w[m], dec.hyper_b[m], 3);
         // hyper: [32, 1, 1]
 
         // Dot product: hyper^T @ up_flat → [1, 288*288, 1]
         // Use mul_mat: up_flat^T [288*288, 32] @ hyper [32, 1] → [288*288, 1, 1]
-        auto* mask = ggml_mul_mat(ctx, up_flat, hyper);  // [288*288, 1, 1]
+        auto* mask = ggml_mul_mat(ctx, up_flat, hyper_out);  // [288*288, 1, 1]
         mask_list[m] = mask;
     }
 
@@ -10914,7 +10947,7 @@ sam3_result sam3_segment_pvs(sam3_state& state,
 #if SAM3_LOG_LEVEL >= 1
         auto t0 = std::chrono::high_resolution_clock::now();
 #endif
-        if (!sam3_graph_compute(model.backend, graph, state.n_threads)) {
+        if (!sam3_graph_compute(model.backend, graph, state.n_threads, model.compute_mtx)) {
             return result;
         }
 #if SAM3_LOG_LEVEL >= 1
@@ -11287,7 +11320,7 @@ static sam3_prop_output sam3_propagate_single(
         ggml_backend_tensor_set(trk_s1, s1.data(), 0, D * H1 * H1 * sizeof(float));
     }
 
-    if (!sam3_graph_compute(model.backend, graph, 4)) {
+    if (!sam3_graph_compute(model.backend, graph, 4, model.compute_mtx)) {
         return output;
     }
 
@@ -11485,7 +11518,7 @@ static bool sam3_encode_memory(
         ggml_backend_tensor_get(state.neck_trk[2], pix_data.data(), 0, D * H * H * sizeof(float));
         ggml_backend_tensor_set(pix_in_raw, pix_data.data(), 0, D * H * H * sizeof(float));
     }
-    if (!sam3_graph_compute(model.backend, g, 4)) {
+    if (!sam3_graph_compute(model.backend, g, 4, model.compute_mtx)) {
         return false;
     }
 
@@ -12040,44 +12073,201 @@ bool sam3_save_mask(const sam3_mask& mask, const std::string& path) {
                           mask.data.data(), mask.width) != 0;
 }
 
+// ── spawn a process from an argv array and read its stdout ────────────────
+// Video paths come from the network (upload filenames, URLs) and must never
+// be interpolated into a shell command line: no quoting scheme makes
+// $(...), backticks, or embedded quotes inert. These helpers spawn the
+// process directly with no shell in between, so any path — quotes, dollars,
+// spaces included — is passed verbatim as a single argv element.
+//   POSIX: pipe + posix_spawnp, stdout dup2'd to the pipe, stderr on
+//          /dev/null, read end fdopen'd.
+//   Windows: CreateProcess with a stdout pipe and standard MSVCRT argv
+//            quoting (only '"' and trailing '\' need escaping); the C
+//            runtime re-parses the string back into argv, cmd.exe is never
+//            involved.
+static FILE * sam3_spawn_read(const std::vector<std::string> & argv, sam3_pid_t & pid);
+
+static int sam3_spawn_close(FILE * fp, sam3_pid_t pid);
+
+#ifndef _WIN32
+static FILE * sam3_spawn_read(const std::vector<std::string> & argv, sam3_pid_t & pid) {
+    pid = 0;
+    int fds[2];
+    if (pipe(fds) != 0) {
+        return nullptr;
+    }
+
+    std::vector<char*> cargv;
+    cargv.reserve(argv.size() + 1);
+    for (const auto & a : argv) {
+        cargv.push_back(const_cast<char*>(a.c_str()));
+    }
+    cargv.push_back(nullptr);
+
+    int devnull = open("/dev/null", O_WRONLY);
+
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_addclose(&fa, fds[0]);
+    posix_spawn_file_actions_adddup2(&fa, fds[1], STDOUT_FILENO);
+    if (devnull >= 0) {
+        posix_spawn_file_actions_adddup2(&fa, devnull, STDERR_FILENO);
+        posix_spawn_file_actions_addclose(&fa, devnull);
+    }
+
+    if (posix_spawnp(&pid, cargv[0], &fa, nullptr, cargv.data(), environ) != 0) {
+        pid = 0;
+        close(fds[0]);
+        close(fds[1]);
+        if (devnull >= 0) close(devnull);
+        posix_spawn_file_actions_destroy(&fa);
+        return nullptr;
+    }
+
+    close(fds[1]);
+    if (devnull >= 0) close(devnull);
+    posix_spawn_file_actions_destroy(&fa);
+    return fdopen(fds[0], "r");
+}
+
+static int sam3_spawn_close(FILE * fp, sam3_pid_t pid) {
+    const int rc = fclose(fp);
+    if (pid > 0) {
+        int status = 0;
+        waitpid(pid, &status, 0);
+    }
+    return rc;
+}
+#else
+static std::string sam3_win_quote_arg(const std::string & a) {
+    // MSVCRT command-line quoting: backslashes are only special before a
+    // double quote or at the end of the argument (they would escape the
+    // closing quote), double quotes are escaped with a backslash.
+    std::string out = "\"";
+    size_t n_bs = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (a[i] == '\\') {
+            ++n_bs;
+            continue;
+        }
+        if (a[i] == '"') {
+            out.append(2 * n_bs + 1, '\\');
+            out += '"';
+        } else {
+            out.append(n_bs, '\\');
+            out += a[i];
+        }
+        n_bs = 0;
+    }
+    out.append(2 * n_bs, '\\');  // trailing backslashes before closing quote
+    out += '"';
+    return out;
+}
+
+static FILE * sam3_spawn_read(const std::vector<std::string> & argv, sam3_pid_t & pid) {
+    pid = 0;
+
+    std::string cmdline;
+    for (const auto & a : argv) {
+        if (!cmdline.empty()) cmdline += ' ';
+        cmdline += sam3_win_quote_arg(a);
+    }
+
+    SECURITY_ATTRIBUTES sa;
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = nullptr;
+    sa.bInheritHandle = TRUE;
+
+    HANDLE rd = nullptr, wr = nullptr;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) {
+        return nullptr;
+    }
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+
+    HANDLE devnull = CreateFileA("NUL", GENERIC_WRITE, 0, &sa, OPEN_EXISTING, 0, nullptr);
+
+    STARTUPINFOA si;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput  = GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdOutput = wr;
+    si.hStdError  = devnull != INVALID_HANDLE_VALUE ? devnull : wr;
+
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&pi, sizeof(pi));
+    if (!CreateProcessA(nullptr, &cmdline[0], nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi)) {
+        CloseHandle(rd);
+        CloseHandle(wr);
+        if (devnull != INVALID_HANDLE_VALUE) CloseHandle(devnull);
+        return nullptr;
+    }
+
+    CloseHandle(wr);
+    if (devnull != INVALID_HANDLE_VALUE) CloseHandle(devnull);
+    CloseHandle(pi.hThread);
+    pid = (sam3_pid_t)(intptr_t) pi.hProcess;
+
+    int fd = _open_osfhandle((intptr_t) rd, _O_RDONLY);
+    if (fd < 0) {
+        CloseHandle(rd);
+        return nullptr;
+    }
+    return _fdopen(fd, "rb");
+}
+
+static int sam3_spawn_close(FILE * fp, sam3_pid_t pid) {
+    const int rc = fclose(fp);
+    if (pid > 0) {
+        HANDLE h = (HANDLE)(intptr_t) pid;
+        WaitForSingleObject(h, INFINITE);
+        CloseHandle(h);
+    }
+    return rc;
+}
+#endif
+
 sam3_image sam3_decode_video_frame(const std::string& video_path, int frame_index) {
     sam3_image img;
 
-    // Use ffmpeg to extract a single frame as raw RGB (frame-accurate)
-    char cmd[1024];
-    snprintf(cmd, sizeof(cmd),
-             "ffmpeg -nostdin -loglevel error -i \"%s\" "
-             "-vf \"select=eq(n\\,%d)\" -frames:v 1 "
-             "-f rawvideo -pix_fmt rgb24 pipe:1 2>%s",
-             video_path.c_str(), frame_index, SAM3_NULL_DEV);
+    // ffmpeg extracts a single frame as raw RGB (frame-accurate). The path is
+    // passed as argv without a shell: filenames from the network must never
+    // be interpolated into a command line.
+    char select_arg[64];
+    snprintf(select_arg, sizeof(select_arg), "select=eq(n\\,%d)", frame_index);
 
-    // First, get dimensions
-    char info_cmd[1024];
-    snprintf(info_cmd, sizeof(info_cmd),
-             "ffprobe -v error -select_streams v:0 "
-             "-show_entries stream=width,height -of csv=p=0 \"%s\" 2>%s",
-             video_path.c_str(), SAM3_NULL_DEV);
-    FILE* fp = popen(info_cmd, SAM3_POPEN_READ);
+    const std::vector<std::string> info_argv = {
+        "ffprobe", "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "stream=width,height", "-of", "csv=p=0",
+        video_path,
+    };
+    sam3_pid_t pid = 0;
+    FILE* fp = sam3_spawn_read(info_argv, pid);
     if (!fp) return img;
     int w = 0, h = 0;
     if (fscanf(fp, "%d,%d", &w, &h) != 2) {
-        pclose(fp);
+        sam3_spawn_close(fp, pid);
         return img;
     }
-    pclose(fp);
+    sam3_spawn_close(fp, pid);
 
     img.width = w;
     img.height = h;
     img.channels = 3;
     img.data.resize(w * h * 3);
 
-    fp = popen(cmd, SAM3_POPEN_READ);
+    const std::vector<std::string> frame_argv = {
+        "ffmpeg", "-nostdin", "-loglevel", "error", "-i", video_path,
+        "-vf", select_arg, "-frames:v", "1",
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+    };
+    fp = sam3_spawn_read(frame_argv, pid);
     if (!fp) {
         img.data.clear();
         return img;
     }
     size_t nread = fread(img.data.data(), 1, img.data.size(), fp);
-    pclose(fp);
+    sam3_spawn_close(fp, pid);
     if (nread != img.data.size()) {
         img.data.clear();
     }
@@ -12085,16 +12275,69 @@ sam3_image sam3_decode_video_frame(const std::string& video_path, int frame_inde
     return img;
 }
 
+struct sam3_video_decoder {
+    FILE * pipe = nullptr;
+    sam3_pid_t child_pid = 0;
+    int width  = 0;
+    int height = 0;
+    std::vector<uint8_t> buf;
+};
+
+sam3_video_decoder * sam3_video_decoder_open(const std::string& video_path, int width, int height) {
+    if (width <= 0 || height <= 0) return nullptr;
+
+    const std::vector<std::string> argv = {
+        "ffmpeg", "-nostdin", "-loglevel", "error", "-i", video_path,
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+    };
+    sam3_pid_t pid = 0;
+    FILE* fp = sam3_spawn_read(argv, pid);
+    if (!fp) return nullptr;
+
+    auto* dec = new sam3_video_decoder();
+    dec->pipe = fp;
+    dec->child_pid = pid;
+    dec->width = width;
+    dec->height = height;
+    dec->buf.resize(static_cast<size_t>(width) * height * 3);
+    return dec;
+}
+
+bool sam3_video_decoder_read(sam3_video_decoder* dec, sam3_image& frame) {
+    if (!dec || !dec->pipe) return false;
+
+    const size_t need = dec->buf.size();
+    size_t got = 0;
+    while (got < need) {
+        size_t n = fread(dec->buf.data() + got, 1, need - got, dec->pipe);
+        if (n == 0) break;  // EOF or read error
+        got += n;
+    }
+    if (got != need) return false;
+
+    frame.width = dec->width;
+    frame.height = dec->height;
+    frame.channels = 3;
+    frame.data = dec->buf;
+    return true;
+}
+
+void sam3_video_decoder_close(sam3_video_decoder* dec) {
+    if (!dec) return;
+    if (dec->pipe) sam3_spawn_close(dec->pipe, dec->child_pid);
+    delete dec;
+}
+
 sam3_video_info sam3_get_video_info(const std::string& video_path) {
     sam3_video_info info;
 
-    char cmd[1024];
-    snprintf(cmd, sizeof(cmd),
-             "ffprobe -v error -select_streams v:0 "
-             "-show_entries stream=width,height,r_frame_rate,nb_frames "
-             "-of csv=p=0 \"%s\" 2>%s",
-             video_path.c_str(), SAM3_NULL_DEV);
-    FILE* fp = popen(cmd, SAM3_POPEN_READ);
+    const std::vector<std::string> argv = {
+        "ffprobe", "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "stream=width,height,r_frame_rate,nb_frames",
+        "-of", "csv=p=0", video_path,
+    };
+    sam3_pid_t pid = 0;
+    FILE* fp = sam3_spawn_read(argv, pid);
     if (!fp) return info;
 
     int w = 0, h = 0, num = 0, den = 1, nf = 0;
@@ -12104,7 +12347,7 @@ sam3_video_info sam3_get_video_info(const std::string& video_path) {
         info.fps = (den > 0) ? static_cast<float>(num) / den : 0.0f;
         info.n_frames = nf;
     }
-    pclose(fp);
+    sam3_spawn_close(fp, pid);
     return info;
 }
 
@@ -12501,7 +12744,7 @@ bool sam3_test_dump_text_encoder(const sam3_model& model,
     sam3_fill_causal_mask(mask_data.data(), L, token_ids.data());
     ggml_backend_tensor_set(causal_mask, mask_data.data(), 0, L * L * sizeof(ggml_fp16_t));
 
-    sam3_graph_compute(model.backend, graph, n_threads);
+    sam3_graph_compute(model.backend, graph, n_threads, model.compute_mtx);
 
     bool ok = true;
     for (const auto& name : tensor_names) {
@@ -12809,7 +13052,7 @@ bool sam3_test_dump_phase5(const sam3_model& model,
         ggml_backend_tensor_set(fpn1_feats, f1.data(), 0, n1 * sizeof(float));
     }
 
-    sam3_graph_compute(model.backend, graph, n_threads);
+    sam3_graph_compute(model.backend, graph, n_threads, model.compute_mtx);
 
     bool ok = true;
     for (const auto& item : direct_tensors) {
@@ -13102,7 +13345,7 @@ bool sam3_test_dump_phase5_from_ref_inputs(const sam3_model& model,
         ggml_backend_tensor_set(text_attn_bias, attn_bias.data(), 0, L * sizeof(float));
     }
 
-    sam3_graph_compute(model.backend, graph, n_threads);
+    sam3_graph_compute(model.backend, graph, n_threads, model.compute_mtx);
 
     bool ok = true;
     for (const auto& item : direct_tensors) {
@@ -13262,7 +13505,7 @@ bool sam3_test_fenc_only(const sam3_model& model,
 
     // ── Compute ──
     fprintf(stderr, "%s: computing fenc graph (%d nodes)...\n", __func__, ggml_graph_n_nodes(graph));
-    sam3_graph_compute(model.backend, graph, n_threads);
+    sam3_graph_compute(model.backend, graph, n_threads, model.compute_mtx);
 
     // ── Dump outputs ──
     bool ok = true;
@@ -13476,7 +13719,7 @@ static bool sam3_test_dump_phase6_impl(const sam3_model& model,
                                 pe_cache_state.dense_nomask_cache.size() * sizeof(float));
     }
 
-    sam3_graph_compute(model.backend, graph, n_threads);
+    sam3_graph_compute(model.backend, graph, n_threads, model.compute_mtx);
 
     bool ok = true;
     for (const auto& item : direct_tensors) {
@@ -13651,7 +13894,7 @@ bool sam3_test_dump_geom_enc(const sam3_model& model,
     }
 
     // Compute
-    sam3_graph_compute(model.backend, graph, n_threads);
+    sam3_graph_compute(model.backend, graph, n_threads, model.compute_mtx);
 
     // Dump outputs
     mkdir(output_dir.c_str(), 0755);
@@ -13810,7 +14053,7 @@ static bool sam3_test_dump_phase7_mem_slot_current(
     // Mask is in WHCB layout = row-major over (w, h): just upload flat
     ggml_backend_tensor_set(mask_in, m_interp.data(), 0, m_interp.size() * sizeof(float));
 
-    sam3_graph_compute(model.backend, graph, n_threads);
+    sam3_graph_compute(model.backend, graph, n_threads, model.compute_mtx);
 
     // Read output and apply no_obj_embed_spatial if occluded
     mem_out_data.resize(MD * H * H);
@@ -14121,7 +14364,7 @@ bool sam3_test_dump_phase7_from_ref_inputs(const sam3_model& model,
     ggml_backend_tensor_set(dense_emb, pe_cache_state.dense_nomask_cache.data(), 0,
                             pe_cache_state.dense_nomask_cache.size() * sizeof(float));
 
-    sam3_graph_compute(model.backend, graph, n_threads);
+    sam3_graph_compute(model.backend, graph, n_threads, model.compute_mtx);
 
     // Dump the mem_attn_input manually (it's now x = curr + 0.1*src_pos, not just curr)
     // The named tensor "phase7_mem_attn_input" is no longer in the graph since we
