@@ -37,6 +37,10 @@ sam3.cpp — a C++14 port of Meta's SAM 3 (Segment Anything Model 3) using ggml 
 
 3. **Model weight tensors are safe.** The model's weight tensors (in `model.xxx.weight`) live in a separate persistent buffer and are never managed by the graph allocator. They can be referenced directly in graph ops (e.g., `ggml_mul_mat(ctx, model.layer.weight, x)`).
 
+4. **Zero-copy alternative to the CPU round trip:** `ggml_view_tensor(ctx, state.neck_trk[k])` is a fresh tensor with no `op`/`src`, so it is a graph *leaf*: no ancestors are pulled in, and the allocator aliases the persistent buffer instead of copying. Use it (optionally wrapped in `ggml_reshape_*`) wherever rule 2 would otherwise copy a state tensor through a `std::vector<float>`. The state's encode graph (`state.ctx`/`state.galloc`) stays alive until the next encode, so the alias is valid for every downstream stage of that frame. Never use `ggml_reshape_*`/`ggml_view_*` directly on the state tensor itself (that is rule 2 again).
+
+5. **RoPE positions are graph inputs.** Blocks that use ggml's native `ggml_rope_multi` (ViT attention, memory attention) take an I32 position tensor built by `sam3_rope_pos_2d`; after `ggml_gallocr_alloc_graph`, call `sam3_set_rope_pos_inputs(ctx)` to fill every such tensor in the context. The matching Q/K weight rows are permuted per head at load time (`sam3_permute_rope_rows`), so the `.ggml` file layout is unchanged.
+
 **Functions that follow this pattern:** `sam3_segment_pcs` (5 sub-graphs), `sam3_segment_pvs`, `sam3_propagate_single`, `sam3_encode_memory`.
 
 ## Reference implementations
@@ -72,6 +76,12 @@ cd build && cmake .. && make -j$(sysctl -n hw.ncpu)
 ```
 
 Tests: `cmake .. -DSAM3_BUILD_TESTS=ON`
+
+## Profiling a graph
+
+`SAM3_PROFILE=1` makes every `sam3_graph_compute` call print a per-op time table and the slowest nodes (op, shape, source types) to stderr. Use it with `sam3_benchmark --filter ... --n-frames 3` or the example binaries to find the hot op before changing anything; it works on CPU and Metal.
+
+On CPU, quantized 2D weights are placed in ggml's "repack" buffer type at load (`sam3_alloc_repack_weights`): their rows are interleaved for the fastest Q4_0/Q8_0 GEMM kernels and **can only be consumed by `ggml_mul_mat`**. A weight that is read back with `sam3_read_f32`/`ggml_backend_tensor_get`, or used in any other op, must be excluded there by name (see the `obj_ptr_` and `geom.` exclusions). `SAM3_NO_REPACK=1` disables the repack layout for A/B comparisons.
 
 ## Benchmarking
 
