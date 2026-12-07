@@ -23,17 +23,23 @@
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 
 #ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN   // no <rpcndr.h>: it #defines `hyper` (and more) as keywords
+#define NOMINMAX              // keep std::min / std::max usable
+#include <windows.h>
 #include <direct.h>
+#include <fcntl.h>
 #include <io.h>
-#define popen  _popen
-#define pclose _pclose
+#include <cstdint>
 #define mkdir(path, mode) _mkdir(path)
-#define SAM3_NULL_DEV   "NUL"
-#define SAM3_POPEN_READ "rb"
+typedef intptr_t sam3_pid_t;  // holds a process HANDLE
 #else
+#include <fcntl.h>
+#include <spawn.h>
 #include <sys/stat.h>
-#define SAM3_NULL_DEV   "/dev/null"
-#define SAM3_POPEN_READ "r"
+#include <sys/wait.h>
+#include <unistd.h>
+extern char ** environ;
+typedef pid_t sam3_pid_t;
 #endif
 
 /* C++ standard library */
@@ -45,6 +51,7 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -848,6 +855,7 @@ struct edgetam_perceiver {
 struct sam3_model {
     sam3_hparams        hparams;
     ggml_type           weight_type = GGML_TYPE_F16;
+    bool                tracker_present = true;
 
     // ── SAM3-specific (loaded only when model_type != SAM2) ──────────────
     sam3_vit            vit;
@@ -878,6 +886,14 @@ struct sam3_model {
     struct ggml_tensor* obj_ptr_proj_b[3]  = {};
     struct ggml_tensor* no_obj_ptr         = nullptr;
     struct ggml_tensor* obj_ptr_tpos_w     = nullptr;
+
+    // Serializes backend compute across states/slots/sessions: ggml
+    // backends are not safe for concurrent graph_compute from two threads
+    // (CPU reuses one work_data buffer, Metal/CUDA share command queues).
+    // Every graph execution goes through sam3_graph_compute(), which takes
+    // this lock, so stages from different sam3_state objects can interleave
+    // safely while the backend itself stays single-threaded.
+    mutable std::mutex compute_mtx;
     struct ggml_tensor* obj_ptr_tpos_b     = nullptr;
 
     // standalone tracker/SAM2 top-level tensors
@@ -961,14 +977,17 @@ struct sam3_masklet {
     bool  confirmed   = false;
     int   mds_sum     = 0;
 
-    // last predicted mask logits (owned by tracker ctx)
+    // last predicted mask logits
     struct ggml_tensor* mask_logits = nullptr;  // [1, 1, 288, 288]
     struct ggml_tensor* obj_ptr = nullptr;      // [1, 256]
 };
 
+// Memory-bank contents live on the host: they are only ever re-uploaded as
+// graph inputs, so there is nothing to own on the backend and dropping a slot
+// releases it. (A shared fixed-size ggml context ran out of tensor objects
+// after ~1365 masklet-frames, see #36.)
 struct sam3_memory_slot {
-    struct ggml_tensor* spatial_feats  = nullptr;  // [64, 72, 72]
-    struct ggml_tensor* spatial_pe     = nullptr;  // [64, 72, 72]
+    std::vector<float>  spatial_feats;          // [64 * N], N = H*H or perceiver latents
     int                 frame_index    = -1;
     bool                is_cond_frame  = false;
 };
@@ -982,16 +1001,11 @@ struct sam3_tracker {
     std::vector<sam3_masklet> pending;
 
     std::map<int, std::vector<sam3_memory_slot>> mem_banks;
-    std::map<int, std::vector<std::pair<int, struct ggml_tensor*>>> ptr_banks;
+    std::map<int, std::vector<std::pair<int, std::vector<float>>>> ptr_banks;  // (frame, obj_ptr[D])
 
-    struct ggml_context* ctx = nullptr;
     ggml_backend_buffer_t buffer = nullptr;
 
-    // Per-tensor backend buffers allocated by sam3_encode_memory / sam3_store_obj_ptr.
-    // Tracked here so they can be freed on tracker reset.
-    std::vector<ggml_backend_buffer_t> owned_buffers;
-
-    // Cached PE data — pure functions of fixed hyperparameters, computed once.
+    // Cached PE / RoPE data — pure functions of fixed hyperparameters, computed once.
     bool pe_caches_valid = false;
     std::vector<float> cached_sinpe_256;       // sam3_sinusoidal_pe_2d(72, 72, 256)
     std::vector<float> cached_sinpe_64;        // sam3_sinusoidal_pe_2d(72, 72, 64)
@@ -1009,8 +1023,9 @@ static int sam3_eff_feat_size(const sam3_state& s, const sam3_hparams& hp) {
 ** Internal Helper Declarations
 *****************************************************************************/
 
-// graph execution
-static bool sam3_graph_compute(ggml_backend_t backend, struct ggml_cgraph* graph, int n_threads);
+// graph execution: locks model.compute_mtx around the backend call — ggml
+// backends are not safe for concurrent compute (see sam3_model::compute_mtx).
+static bool sam3_graph_compute(ggml_backend_t backend, struct ggml_cgraph* graph, int n_threads, std::mutex& compute_mtx);
 
 // ggml building blocks
 static struct ggml_tensor* sam3_layer_norm(struct ggml_context* ctx,
@@ -1076,7 +1091,8 @@ static bool sam3_graph_compute_profiled(ggml_backend_t backend, struct ggml_cgra
     return true;
 }
 
-static bool sam3_graph_compute(ggml_backend_t backend, struct ggml_cgraph* graph, int n_threads) {
+static bool sam3_graph_compute(ggml_backend_t backend, struct ggml_cgraph* graph, int n_threads, std::mutex& compute_mtx) {
+    std::lock_guard<std::mutex> lock(compute_mtx);
     if (ggml_backend_is_cpu(backend)) {
         ggml_backend_cpu_set_n_threads(backend, n_threads);
     }
@@ -1872,7 +1888,8 @@ static void sam2_register_tensors(sam3_model& model) {
         return t;
     };
     auto T2h = [&](const std::string& name, int64_t d0, int64_t d1) -> ggml_tensor* {
-        auto* t = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, d0, d1);
+        // Re-laid deconv weights: F32 stays F32 (precision, see sam3_conv_2d), else F16.
+        auto* t = ggml_new_tensor_2d(ctx, WTYPE == GGML_TYPE_F32 ? GGML_TYPE_F32 : GGML_TYPE_F16, d0, d1);
         ggml_set_name(t, name.c_str());
         tensors[name] = t;
         return t;
@@ -2202,7 +2219,8 @@ static void edgetam_register_tensors(sam3_model& model) {
         return t;
     };
     auto T2h = [&](const std::string& name, int64_t d0, int64_t d1) -> ggml_tensor* {
-        auto* t = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, d0, d1);
+        // Re-laid deconv weights: F32 stays F32 (precision, see sam3_conv_2d), else F16.
+        auto* t = ggml_new_tensor_2d(ctx, WTYPE == GGML_TYPE_F32 ? GGML_TYPE_F32 : GGML_TYPE_F16, d0, d1);
         ggml_set_name(t, name.c_str());
         tensors[name] = t;
         return t;
@@ -2560,8 +2578,9 @@ static void edgetam_register_tensors(sam3_model& model) {
 // Register all tensor names in the model struct so we can look them up by name
 // when loading from the binary file. This creates ggml tensors with no_alloc
 // (metadata only) and populates model.tensors.
-static void sam3_register_tensors(sam3_model& model) {
+static void sam3_register_tensors(sam3_model& model, bool register_tracker) {
     const auto& hp = model.hparams;
+    model.tracker_present = register_tracker;
     auto& tensors = model.tensors;
     auto ctx = model.ctx;
 
@@ -2603,7 +2622,8 @@ static void sam3_register_tensors(sam3_model& model) {
         return t;
     };
     auto T2h = [&](const std::string& name, int64_t d0, int64_t d1) -> ggml_tensor* {
-        auto* t = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, d0, d1);
+        // Re-laid deconv weights: F32 stays F32 (precision, see sam3_conv_2d), else F16.
+        auto* t = ggml_new_tensor_2d(ctx, WTYPE == GGML_TYPE_F32 ? GGML_TYPE_F32 : GGML_TYPE_F16, d0, d1);
         ggml_set_name(t, name.c_str());
         tensors[name] = t;
         return t;
@@ -2702,7 +2722,9 @@ static void sam3_register_tensors(sam3_model& model) {
     if (!hp.visual_only) {
         register_neck(model.neck_det, "neck.det.");
     }
-    register_neck(model.neck_trk, "neck.trk.");
+    if (register_tracker) {
+        register_neck(model.neck_trk, "neck.trk.");
+    }
 
     // Helper lambdas used by multiple sections (detector + tracker)
     auto reg = [&](const std::string& n, int64_t d0, int64_t d1, bool is_f32 = false) {
@@ -2985,6 +3007,10 @@ static void sam3_register_tensors(sam3_model& model) {
     reg1("seg.semantic_seg_head.bias", 1);
 
     } // end if (!hp.visual_only) — detector-only tensors
+
+    if (!register_tracker) {
+        return;
+    }
 
     // ── SAM prompt encoder ───────────────────────────────────────────────
     model.sam_pe.pe_gaussian = T2f("sam_pe.pe_gaussian", 2, 128);
@@ -3458,7 +3484,7 @@ std::shared_ptr<sam3_model> sam3_load_model(const sam3_params& params) {
 #ifdef GGML_USE_CUDA
     if (params.use_gpu) {
         fprintf(stderr, "%s: using CUDA backend\n", __func__);
-        model->backend = ggml_backend_cuda_init(0); // device 0
+        model->backend = ggml_backend_cuda_init(params.gpu_device);
     }
 #endif
 #ifdef GGML_USE_METAL
@@ -3490,6 +3516,51 @@ std::shared_ptr<sam3_model> sam3_load_model(const sam3_params& params) {
         return nullptr;
     }
 
+    // ── Detect tracker-weight presence (SAM 3.1 detector-only files) ─────
+    bool has_tracker = true;
+    {
+        std::streampos tensors_pos = fin.tellg();
+        bool any_trk = false;
+        for (int t = 0; t < n_tensors && !any_trk; ++t) {
+            int32_t n_dims, name_len, dtype;
+            fin.read(reinterpret_cast<char*>(&n_dims), 4);
+            fin.read(reinterpret_cast<char*>(&name_len), 4);
+            fin.read(reinterpret_cast<char*>(&dtype), 4);
+            if (fin.fail()) break;
+            int64_t n_el = 1;
+            int32_t dim0 = 0;
+            for (int i = 0; i < n_dims; ++i) {
+                int32_t d;
+                fin.read(reinterpret_cast<char*>(&d), 4);
+                if (i == 0) dim0 = d;
+                n_el *= d;
+            }
+            std::string name(name_len, '\0');
+            fin.read(&name[0], name_len);
+            if (name.rfind("neck.trk.", 0) == 0) any_trk = true;
+            size_t pos = fin.tellg();
+            size_t pad = (32 - pos % 32) % 32;
+            if (pad > 0) fin.seekg(pad, std::ios::cur);
+            // skip tensor data (same byte math as sam3_load_tensors)
+            const ggml_type file_type = static_cast<ggml_type>(dtype);
+            size_t bytes;
+            if (ggml_is_quantized(file_type)) {
+                const int64_t n_rows = n_el / dim0;
+                bytes = ggml_row_size(file_type, dim0) * n_rows;
+            } else {
+                const size_t file_elem_size = (file_type == GGML_TYPE_F16) ? 2 : 4;
+                bytes = n_el * file_elem_size;
+            }
+            fin.seekg(bytes, std::ios::cur);
+        }
+        has_tracker = any_trk;
+        fin.clear();
+        fin.seekg(tensors_pos);
+    }
+    if (!has_tracker) {
+        fprintf(stderr, "%s: no tracker weights in file — PVS/tracking disabled\n", __func__);
+    }
+
     // ── Register all tensor shapes ───────────────────────────────────────
     if (model->hparams.is_edgetam()) {
         edgetam_register_tensors(*model);
@@ -3497,7 +3568,7 @@ std::shared_ptr<sam3_model> sam3_load_model(const sam3_params& params) {
         sam2_precompute_hiera_metadata(*model);
         sam2_register_tensors(*model);
     } else {
-        sam3_register_tensors(*model);
+        sam3_register_tensors(*model, has_tracker);
     }
     fprintf(stderr, "%s: registered %zu tensors\n", __func__, model->tensors.size());
 
@@ -4017,8 +4088,43 @@ static struct ggml_tensor* sam3_vit_block_forward(struct ggml_context* ctx,
 
     x = ggml_add(ctx, shortcut, x);
 
+    {
+        char dbg_name[64];
+        snprintf(dbg_name, sizeof(dbg_name), "dbg_block_%d_out", block_idx);
+        ggml_set_name(x, dbg_name);
+    }
+
     return x;
 }
+// ── 2D convolution with precision-preserving im2col ───────────────────────
+// ggml_conv_2d (since ggml efee796c, "uniformize im2col dst_type for all conv
+// ops") builds its im2col buffer in F16 for every kernel type except BF16, so
+// F32 activations are rounded to half precision before the matmul. On the f32
+// SAM 3 ViT this adds a ~3e-4 relative error at the patch embedding that grows
+// to ~40 absolute by block 23. Mirror ggml_conv_2d but keep the im2col buffer
+// in F32 unless the kernel itself is F16 (then F16 is lossless w.r.t. the
+// kernel and matches the previous ggml behaviour for f16 models).
+static struct ggml_tensor* sam3_conv_2d(struct ggml_context* ctx, struct ggml_tensor* a, struct ggml_tensor* b,
+                                        int s0, int s1, int p0, int p1, int d0, int d1) {
+    const enum ggml_type im2col_type = (a->type == GGML_TYPE_F16) ? GGML_TYPE_F16 : GGML_TYPE_F32;
+    auto* im2col = ggml_im2col(ctx, a, b, s0, s1, p0, p1, d0, d1, true, im2col_type);  // [N, OH, OW, IC*KH*KW]
+    auto* result = ggml_mul_mat(ctx,
+        ggml_reshape_2d(ctx, im2col, im2col->ne[0], im2col->ne[3] * im2col->ne[2] * im2col->ne[1]),
+        ggml_reshape_2d(ctx, a, a->ne[0] * a->ne[1] * a->ne[2], a->ne[3]));
+    result = ggml_reshape_4d(ctx, result, im2col->ne[1], im2col->ne[2], im2col->ne[3], a->ne[3]);  // [OC, N, OH, OW]
+    return ggml_cont(ctx, ggml_permute(ctx, result, 0, 1, 3, 2));                                   // [N, OC, OH, OW]
+}
+
+// kernel-size stride, no padding (ggml_conv_2d_sk_p0 equivalent)
+static struct ggml_tensor* sam3_conv_2d_sk_p0(struct ggml_context* ctx, struct ggml_tensor* a, struct ggml_tensor* b) {
+    return sam3_conv_2d(ctx, a, b, a->ne[0], a->ne[1], 0, 0, 1, 1);
+}
+
+// stride 1, half padding (ggml_conv_2d_s1_ph equivalent)
+static struct ggml_tensor* sam3_conv_2d_s1_ph(struct ggml_context* ctx, struct ggml_tensor* a, struct ggml_tensor* b) {
+    return sam3_conv_2d(ctx, a, b, 1, 1, a->ne[0] / 2, a->ne[1] / 2, 1, 1);
+}
+
 
 // Build the full ViT graph.
 // Input: [img_size, img_size, 3, 1] (ggml convention: [W, H, C, B])
@@ -4030,7 +4136,8 @@ static struct ggml_tensor* sam3_build_vit_prefix_graph(struct ggml_context* ctx,
     const int E = hp.vit_embed_dim;  // 1024
 
     // Patch embedding: ggml conv outputs [W, H, E, 1], permute to [E, W, H, B]
-    auto* x = ggml_conv_2d_sk_p0(ctx, model.vit.patch_embed_w, input);
+    auto* x = sam3_conv_2d_sk_p0(ctx, model.vit.patch_embed_w, input);
+    ggml_set_name(x, "dbg_patch_embed");
     x = ggml_cont(ctx, ggml_permute(ctx, x, 1, 2, 0, 3));
 
     // pos_embed [E, 24, 24] is Hiera pretrained resolution — tile to [E, W, H]
@@ -4042,10 +4149,13 @@ static struct ggml_tensor* sam3_build_vit_prefix_graph(struct ggml_context* ctx,
     auto* pos_tiled = ggml_repeat(ctx, pos_2d, pos_target);
 
     x = ggml_add(ctx, x, pos_tiled);
+    ggml_set_name(x, "dbg_after_pos_embed");
 
     x = ggml_norm(ctx, x, 1e-5f);
+    ggml_set_name(x, "dbg_ln_pre_norm");
     x = ggml_mul_inplace(ctx, x, model.vit.ln_pre_w);
     x = ggml_add_inplace(ctx, x, model.vit.ln_pre_b);
+    ggml_set_name(x, "dbg_after_ln_pre");
 
     return x;
 }
@@ -4138,7 +4248,7 @@ static void sam3_build_neck_graph(struct ggml_context* ctx,
         s0 = sam3_deconv2x2_s2(ctx, neck.scales[0].deconv2_w, neck.scales[0].deconv2_b, s0);
         s0 = sam3_conv1x1(ctx, neck.scales[0].conv1x1_w, neck.scales[0].conv1x1_b, s0);
         s0 = to_whc(s0);
-        s0 = ggml_conv_2d_s1_ph(ctx, neck.scales[0].conv3x3_w, s0);
+        s0 = sam3_conv_2d_s1_ph(ctx, neck.scales[0].conv3x3_w, s0);
         s0 = add_bias(s0, neck.scales[0].conv3x3_b);
         out[0] = ggml_cont(ctx, ggml_permute(ctx, s0, 1, 2, 0, 3));
     }
@@ -4148,7 +4258,7 @@ static void sam3_build_neck_graph(struct ggml_context* ctx,
         auto* s1 = sam3_deconv2x2_s2(ctx, neck.scales[1].deconv1_w, neck.scales[1].deconv1_b, vit_out);
         s1 = sam3_conv1x1(ctx, neck.scales[1].conv1x1_w, neck.scales[1].conv1x1_b, s1);
         s1 = to_whc(s1);
-        s1 = ggml_conv_2d_s1_ph(ctx, neck.scales[1].conv3x3_w, s1);
+        s1 = sam3_conv_2d_s1_ph(ctx, neck.scales[1].conv3x3_w, s1);
         s1 = add_bias(s1, neck.scales[1].conv3x3_b);
         out[1] = ggml_cont(ctx, ggml_permute(ctx, s1, 1, 2, 0, 3));
     }
@@ -4157,7 +4267,7 @@ static void sam3_build_neck_graph(struct ggml_context* ctx,
     {
         auto* s2 = sam3_conv1x1(ctx, neck.scales[2].conv1x1_w, neck.scales[2].conv1x1_b, vit_out);
         s2 = to_whc(s2);
-        s2 = ggml_conv_2d_s1_ph(ctx, neck.scales[2].conv3x3_w, s2);
+        s2 = sam3_conv_2d_s1_ph(ctx, neck.scales[2].conv3x3_w, s2);
         s2 = add_bias(s2, neck.scales[2].conv3x3_b);
         out[2] = ggml_cont(ctx, ggml_permute(ctx, s2, 1, 2, 0, 3));
     }
@@ -4167,9 +4277,9 @@ static void sam3_build_neck_graph(struct ggml_context* ctx,
         // max-pool commutes with the channel-wise 1×1 conv only through the permute:
         // pool first in [W, H, C, B] (ggml_pool_2d works on ne[0], ne[1]), then conv.
         auto* s3 = ggml_pool_2d(ctx, to_whc(vit_out), GGML_OP_POOL_MAX, 2, 2, 2, 2, 0, 0);
-        s3 = ggml_conv_2d_sk_p0(ctx, neck.scales[3].conv1x1_w, s3);
+        s3 = sam3_conv_2d_sk_p0(ctx, neck.scales[3].conv1x1_w, s3);
         s3 = add_bias(s3, neck.scales[3].conv1x1_b);
-        s3 = ggml_conv_2d_s1_ph(ctx, neck.scales[3].conv3x3_w, s3);
+        s3 = sam3_conv_2d_s1_ph(ctx, neck.scales[3].conv3x3_w, s3);
         s3 = add_bias(s3, neck.scales[3].conv3x3_b);
         out[3] = ggml_cont(ctx, ggml_permute(ctx, s3, 1, 2, 0, 3));
     }
@@ -4189,14 +4299,22 @@ static struct ggml_tensor* sam3_build_causal_mask(struct ggml_context* ctx, int 
     return mask;
 }
 
-// Fill a pre-allocated causal mask buffer (host-side, F16).
+// Fill a pre-allocated causal+padding mask buffer (host-side, F16).
 // mask_data must hold L*L ggml_fp16_t values.
-static void sam3_fill_causal_mask(ggml_fp16_t* mask_data, int L) {
+// mask[kv][q] = 0 if kv <= q AND token_ids[kv] != 0 (padding), -inf otherwise.
+// token_ids may be nullptr (no padding masking — e.g. legacy test paths).
+//
+// NOTE: the padding term only masks positions after EOT (token id 0), which are
+// masked downstream anyway, so valid-token features are unchanged. The official
+// CLIP tower uses a pure causal mask; the padding mask only makes text features
+// bit-match the transformers reference. It is not a correctness fix for SAM 3.
+static void sam3_fill_causal_mask(ggml_fp16_t* mask_data, int L, const int32_t* token_ids = nullptr) {
     const ggml_fp16_t zero = ggml_fp32_to_fp16(0.0f);
     const ggml_fp16_t neginf = ggml_fp32_to_fp16(-INFINITY);
     for (int q = 0; q < L; ++q) {
         for (int kv = 0; kv < L; ++kv) {
-            mask_data[kv + q * L] = (kv <= q) ? zero : neginf;
+            const bool kv_valid = (token_ids == nullptr) || (token_ids[kv] != 0);
+            mask_data[kv + q * L] = (kv <= q && kv_valid) ? zero : neginf;
         }
     }
 }
@@ -4689,7 +4807,7 @@ static void sam2_build_hiera_graph(struct ggml_context* ctx,
     const auto& hiera = model.hiera;
 
     // ── PatchEmbed: Conv2d(3->E, k=7, s=4, p=3) ──────────────────────────
-    auto* x = ggml_conv_2d(ctx, hiera.patch_embed_w, input, 4, 4, 3, 3, 1, 1);
+    auto* x = sam3_conv_2d(ctx, hiera.patch_embed_w, input, 4, 4, 3, 3, 1, 1);
     // Conv2d output is [OW, OH, E, 1] in ggml layout.
     // Add bias: reshape bias to [1, 1, E, 1] for conv2d output layout.
     x = ggml_add(ctx, x, ggml_reshape_4d(ctx, hiera.patch_embed_b, 1, 1,
@@ -4940,10 +5058,10 @@ static struct ggml_tensor* edgetam_repvit_block_forward(struct ggml_context* ctx
         // Global average pool: [W, H, C, 1] → [1, 1, C, 1]
         auto* pooled = ggml_pool_2d(ctx, x, GGML_OP_POOL_AVG, W, H, W, H, 0, 0);
         // SE operates on tiny [1,1,C,1] — keep using ggml_conv_2d (overhead negligible)
-        auto* se = ggml_conv_2d(ctx, blk.se_fc1_w, pooled, 1, 1, 0, 0, 1, 1);
+        auto* se = sam3_conv_2d(ctx, blk.se_fc1_w, pooled, 1, 1, 0, 0, 1, 1);
         se = edgetam_conv2d_bias(ctx, se, blk.se_fc1_b);
         se = ggml_relu(ctx, se);
-        se = ggml_conv_2d(ctx, blk.se_fc2_w, se, 1, 1, 0, 0, 1, 1);
+        se = sam3_conv_2d(ctx, blk.se_fc2_w, se, 1, 1, 0, 0, 1, 1);
         se = edgetam_conv2d_bias(ctx, se, blk.se_fc2_b);
         se = ggml_sigmoid(ctx, se);
         x = ggml_mul(ctx, x, se);
@@ -4995,10 +5113,10 @@ static void edgetam_build_repvit_graph(struct ggml_context* ctx,
 
     // Stem: conv1 (3→24, k=3, s=2, p=1) + GELU, conv2 (24→48, k=3, s=2, p=1), NO GELU
     // Use ggml_conv_2d_direct to avoid im2col + cont overhead (single Metal kernel)
-    auto* x = ggml_conv_2d(ctx, repvit.stem_conv1_w, input, 2, 2, 1, 1, 1, 1);
+    auto* x = sam3_conv_2d(ctx, repvit.stem_conv1_w, input, 2, 2, 1, 1, 1, 1);
     x = edgetam_conv2d_bias(ctx, x, repvit.stem_conv1_b);
     x = ggml_gelu(ctx, x);
-    x = ggml_conv_2d(ctx, repvit.stem_conv2_w, x, 2, 2, 1, 1, 1, 1);
+    x = sam3_conv_2d(ctx, repvit.stem_conv2_w, x, 2, 2, 1, 1, 1, 1);
     x = edgetam_conv2d_bias(ctx, x, repvit.stem_conv2_b);
     // No GELU after stem conv2
 
@@ -5098,7 +5216,7 @@ static bool edgetam_encode_image(sam3_state& state,
     ggml_backend_tensor_set(inp, img_data.data(), 0, img_data.size() * sizeof(float));
 
     // Compute
-    if (!sam3_graph_compute(model.backend, graph, state.n_threads)) {
+    if (!sam3_graph_compute(model.backend, graph, state.n_threads, model.compute_mtx)) {
         fprintf(stderr, "%s: graph compute failed\n", __func__);
         return false;
     }
@@ -5180,6 +5298,7 @@ static std::map<std::string, int> sam3_profile_op_counts(struct ggml_cgraph* gra
 // output_buffers: filled with read-back data (parallel to output_tensors).
 static sam3_profile_subgraph_result sam3_profile_run_subgraph(
         ggml_backend_t backend,
+        std::mutex& compute_mtx,
         struct ggml_cgraph* graph,
         struct ggml_tensor* input_tensor,
         const float* input_data,
@@ -5202,7 +5321,7 @@ static sam3_profile_subgraph_result sam3_profile_run_subgraph(
     // Warm up
     for (int i = 0; i < n_warmup; ++i) {
         ggml_backend_tensor_set(input_tensor, input_data, 0, input_bytes);
-        sam3_graph_compute(backend, graph, n_threads);
+        sam3_graph_compute(backend, graph, n_threads, compute_mtx);
     }
 
     // Timed runs
@@ -5210,7 +5329,7 @@ static sam3_profile_subgraph_result sam3_profile_run_subgraph(
     for (int i = 0; i < n_iter; ++i) {
         ggml_backend_tensor_set(input_tensor, input_data, 0, input_bytes);
         auto t0 = std::chrono::high_resolution_clock::now();
-        sam3_graph_compute(backend, graph, n_threads);
+        sam3_graph_compute(backend, graph, n_threads, compute_mtx);
         auto t1 = std::chrono::high_resolution_clock::now();
         total_us += std::chrono::duration<double, std::micro>(t1 - t0).count();
     }
@@ -5301,7 +5420,7 @@ bool sam3_profile_edgetam_encode(const sam3_model& model,
         }
 
         // Time it (no outputs needed from full graph)
-        auto r = sam3_profile_run_subgraph(model.backend, graph, inp,
+        auto r = sam3_profile_run_subgraph(model.backend, model.compute_mtx, graph, inp,
                                             img_data.data(), img_data.size() * sizeof(float),
                                             n_threads, n_warmup, n_iter);
         if (r.ok) {
@@ -5339,10 +5458,10 @@ bool sam3_profile_edgetam_encode(const sam3_model& model,
         ggml_set_input(inp);
 
         const auto& repvit = model.repvit;
-        auto* x = ggml_conv_2d(ctx0, repvit.stem_conv1_w, inp, 2, 2, 1, 1, 1, 1);
+        auto* x = sam3_conv_2d(ctx0, repvit.stem_conv1_w, inp, 2, 2, 1, 1, 1, 1);
         x = edgetam_conv2d_bias(ctx0, x, repvit.stem_conv1_b);
         x = ggml_gelu(ctx0, x);
-        x = ggml_conv_2d(ctx0, repvit.stem_conv2_w, x, 2, 2, 1, 1, 1, 1);
+        x = sam3_conv_2d(ctx0, repvit.stem_conv2_w, x, 2, 2, 1, 1, 1, 1);
         x = edgetam_conv2d_bias(ctx0, x, repvit.stem_conv2_b);
 
         ggml_set_name(x, "stem_out");
@@ -5352,7 +5471,7 @@ bool sam3_profile_edgetam_encode(const sam3_model& model,
         ggml_build_forward_expand(graph, x);
 
         std::vector<std::vector<float>> out_bufs;
-        auto r = sam3_profile_run_subgraph(model.backend, graph, inp,
+        auto r = sam3_profile_run_subgraph(model.backend, model.compute_mtx, graph, inp,
                                             cur_data.data(), cur_data.size() * sizeof(float),
                                             n_threads, n_warmup, n_iter,
                                             {x}, &out_bufs);
@@ -5411,7 +5530,7 @@ bool sam3_profile_edgetam_encode(const sam3_model& model,
         ggml_build_forward_expand(graph, x);
 
         std::vector<std::vector<float>> out_bufs;
-        auto r = sam3_profile_run_subgraph(model.backend, graph, inp,
+        auto r = sam3_profile_run_subgraph(model.backend, model.compute_mtx, graph, inp,
                                             cur_data.data(), cur_data.size() * sizeof(float),
                                             n_threads, n_warmup, n_iter,
                                             {x}, &out_bufs);
@@ -5487,7 +5606,7 @@ bool sam3_profile_edgetam_encode(const sam3_model& model,
                 ggml_backend_tensor_set(stage_inputs[j], stage_data[j].data(), 0,
                                          stage_data[j].size() * sizeof(float));
             }
-            sam3_graph_compute(model.backend, graph, n_threads);
+            sam3_graph_compute(model.backend, graph, n_threads, model.compute_mtx);
         }
 
         // Timed runs
@@ -5498,7 +5617,7 @@ bool sam3_profile_edgetam_encode(const sam3_model& model,
                                          stage_data[j].size() * sizeof(float));
             }
             auto t0 = std::chrono::high_resolution_clock::now();
-            sam3_graph_compute(model.backend, graph, n_threads);
+            sam3_graph_compute(model.backend, graph, n_threads, model.compute_mtx);
             auto t1 = std::chrono::high_resolution_clock::now();
             total_us += std::chrono::duration<double, std::micro>(t1 - t0).count();
         }
@@ -5748,8 +5867,7 @@ static bool edgetam_perceiver_forward(
         const std::vector<float>& mem_features,  // [64 * H * W]
         const std::vector<float>& mem_pos,        // [64 * H * W]
         int H, int W,
-        std::vector<float>& out_latents,          // output: [512 * 64]
-        std::vector<float>& out_pos) {            // output: [512 * 64]
+        std::vector<float>& out_latents) {        // output: [512 * 64]
     auto t_start = std::chrono::high_resolution_clock::now();
 
     const auto& perc = model.perceiver;
@@ -5862,7 +5980,7 @@ static bool edgetam_perceiver_forward(
         ggml_backend_tensor_set(pos_in, mem_pos.data(), 0,
                                 D * HW * sizeof(float));
 
-        if (!sam3_graph_compute(model.backend, graph, 4)) {
+        if (!sam3_graph_compute(model.backend, graph, 4, model.compute_mtx)) {
             fprintf(stderr, "%s: 1D graph compute failed\n", __func__);
             return false;
         }
@@ -5929,7 +6047,7 @@ static bool edgetam_perceiver_forward(
         ggml_backend_tensor_set(lat_in, latents_2d_data.data(), 0,
                                 D * N_2d * sizeof(float));
 
-        if (!sam3_graph_compute(model.backend, graph, 4)) {
+        if (!sam3_graph_compute(model.backend, graph, 4, model.compute_mtx)) {
             fprintf(stderr, "%s: 2D graph compute failed\n", __func__);
             return false;
         }
@@ -5944,7 +6062,6 @@ static bool edgetam_perceiver_forward(
 
     const int N_total = N_1d + N_2d;  // 512
     out_latents.resize(N_total * D);
-    out_pos.resize(N_total * D);
 
     // 1D latents: first 256 tokens
     memcpy(out_latents.data(), result_1d.data(), D * N_1d * sizeof(float));
@@ -5958,24 +6075,6 @@ static bool edgetam_perceiver_forward(
     // is identical. So we can just copy directly.
     memcpy(out_latents.data() + D * N_1d, result_2d.data(),
            D * N_2d * sizeof(float));
-
-    // ── Position encodings ──────────────────────────────────────────────
-    // 1D path: pos is all zeros (no spatial meaning for global tokens)
-    memset(out_pos.data(), 0, D * N_1d * sizeof(float));
-
-    // 2D path: sinusoidal PE for a 16×16 grid with dim=64
-    // sam3_sinusoidal_pe_2d produces [D, W, H] layout = [64, 16, 16] = [64 * 256]
-    auto pe_2d = sam3_sinusoidal_pe_2d(nw, nw, D);
-    // The PE is in [D, nw_w, nw_h] spatial layout. The 2D latents are indexed
-    // by window (wh, ww) in row-major order. The PE spatial index is
-    // (w + h * nw_w) matching our window index (wh * nw_w + ww) only if
-    // we interpret h=wh, w=ww. sam3_sinusoidal_pe_2d stores as:
-    //   pe[c + x * D + y * D * W]  where x=col, y=row
-    // Window index = wh * nw_w + ww, so we need pe at (y=wh, x=ww):
-    //   pe[c + ww * D + wh * D * nw_w]
-    // Flat token index = wh * nw_w + ww, so dst offset = (wh*nw_w + ww) * D.
-    // We can just copy the PE directly since the spatial ordering matches.
-    memcpy(out_pos.data() + D * N_1d, pe_2d.data(), D * N_2d * sizeof(float));
 
     auto t_end = std::chrono::high_resolution_clock::now();
     auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(t_end - t_start).count();
@@ -6097,7 +6196,7 @@ static bool sam2_encode_image_hiera(sam3_state& state,
     }
 
     // Compute
-    if (!sam3_graph_compute(model.backend, graph, state.n_threads)) {
+    if (!sam3_graph_compute(model.backend, graph, state.n_threads, model.compute_mtx)) {
         return false;
     }
 
@@ -6174,11 +6273,13 @@ bool sam3_encode_image(sam3_state& state,
     ggml_set_name(vit_out, "vit_output");
     ggml_set_output(vit_out);
     struct ggml_tensor* neck_det_out[4] = {};
-    struct ggml_tensor* neck_trk_out[4];
+    struct ggml_tensor* neck_trk_out[4] = {};
     if (!model.hparams.visual_only) {
         sam3_build_neck_graph(ctx0, vit_out, model.neck_det, neck_det_out);
     }
-    sam3_build_neck_graph(ctx0, vit_out, model.neck_trk, neck_trk_out);
+    if (model.tracker_present) {
+        sam3_build_neck_graph(ctx0, vit_out, model.neck_trk, neck_trk_out);
+    }
 
     for (int i = 0; i < 4; ++i) {
         char name[64];
@@ -6187,9 +6288,11 @@ bool sam3_encode_image(sam3_state& state,
             ggml_set_name(neck_det_out[i], name);
             ggml_set_output(neck_det_out[i]);
         }
-        snprintf(name, sizeof(name), "neck_trk_%d", i);
-        ggml_set_name(neck_trk_out[i], name);
-        ggml_set_output(neck_trk_out[i]);
+        if (model.tracker_present) {
+            snprintf(name, sizeof(name), "neck_trk_%d", i);
+            ggml_set_name(neck_trk_out[i], name);
+            ggml_set_output(neck_trk_out[i]);
+        }
     }
 
     struct ggml_cgraph* graph = ggml_new_graph_custom(ctx0, 16384, false);
@@ -6197,7 +6300,9 @@ bool sam3_encode_image(sam3_state& state,
         if (!model.hparams.visual_only) {
             ggml_build_forward_expand(graph, neck_det_out[i]);
         }
-        ggml_build_forward_expand(graph, neck_trk_out[i]);
+        if (model.tracker_present) {
+            ggml_build_forward_expand(graph, neck_trk_out[i]);
+        }
     }
 
     // Reuse the previous frame's allocator (its buffer is kept when the new graph
@@ -6222,7 +6327,7 @@ bool sam3_encode_image(sam3_state& state,
 #if SAM3_LOG_LEVEL >= 1
         auto t0 = std::chrono::high_resolution_clock::now();
 #endif
-        if (!sam3_graph_compute(model.backend, graph, state.n_threads)) {
+        if (!sam3_graph_compute(model.backend, graph, state.n_threads, model.compute_mtx)) {
             return false;
         }
 #if SAM3_LOG_LEVEL >= 1
@@ -6239,7 +6344,7 @@ bool sam3_encode_image(sam3_state& state,
 
     for (int i = 0; i < 4; ++i) {
         state.neck_det[i] = model.hparams.visual_only ? nullptr : neck_det_out[i];
-        state.neck_trk[i] = neck_trk_out[i];
+        state.neck_trk[i] = model.tracker_present ? neck_trk_out[i] : nullptr;
     }
 
     // PEs live in a separate buffer so they survive gallocr teardown. They depend only
@@ -6397,7 +6502,7 @@ bool sam3_encode_vit_from_preprocessed_selective(sam3_state                    &
 
     const size_t data_bytes = (size_t) 3 * img_size * img_size * sizeof(float);
     ggml_backend_tensor_set(inp, chw_data, 0, data_bytes);
-    if (!sam3_graph_compute(model.backend, graph, state.n_threads)) {
+    if (!sam3_graph_compute(model.backend, graph, state.n_threads, model.compute_mtx)) {
         ggml_gallocr_free(galloc);
         ggml_free(ctx0);
         return false;
@@ -6487,7 +6592,7 @@ bool sam3_test_run_vit_block0_input(const sam3_model   & model,
 
     const size_t input_bytes = (size_t) 3 * img_size * img_size * sizeof(float);
     ggml_backend_tensor_set(input, chw_data, 0, input_bytes);
-    sam3_graph_compute(model.backend, graph, n_threads);
+    sam3_graph_compute(model.backend, graph, n_threads, model.compute_mtx);
 
     for (int i = 0; i < 4; ++i) {
         output_ne[i] = output->ne[i];
@@ -6599,7 +6704,7 @@ bool sam3_test_run_vit_prefix_stage(const sam3_model         & model,
     } else {
         ggml_backend_tensor_set(input, input_data, 0, (size_t) ggml_nbytes(input));
     }
-    sam3_graph_compute(model.backend, graph, n_threads);
+    sam3_graph_compute(model.backend, graph, n_threads, model.compute_mtx);
 
     for (int i = 0; i < 4; ++i) {
         output_ne[i] = output->ne[i];
@@ -6848,7 +6953,7 @@ static struct ggml_tensor * sam3_build_vit_prefix_stage_from_input(struct ggml_c
         }
 
         case SAM3_VIT_PREFIX_STAGE_PATCH_EMBED: {
-            struct ggml_tensor * x = ggml_conv_2d_sk_p0(ctx, model.vit.patch_embed_w, input);
+            struct ggml_tensor * x = sam3_conv_2d_sk_p0(ctx, model.vit.patch_embed_w, input);
             return ggml_cont(ctx, ggml_permute(ctx, x, 1, 2, 0, 3));
         }
 
@@ -7044,7 +7149,7 @@ bool sam3_test_run_vit_block_stage(const sam3_model        & model,
 
     const size_t input_bytes = (size_t) ne[0] * (size_t) ne[1] * (size_t) ne[2] * (size_t) ne[3] * sizeof(float);
     ggml_backend_tensor_set(input, input_data, 0, input_bytes);
-    sam3_graph_compute(model.backend, graph, n_threads);
+    sam3_graph_compute(model.backend, graph, n_threads, model.compute_mtx);
 
     for (int i = 0; i < 4; ++i) {
         output_ne[i] = output->ne[i];
@@ -7114,7 +7219,7 @@ bool sam3_encode_image_from_preprocessed(sam3_state& state,
 
         ggml_backend_tensor_set(inp, chw_data, 0, 3 * img_size * img_size * sizeof(float));
 
-        if (!sam3_graph_compute(model.backend, graph, state.n_threads)) {
+        if (!sam3_graph_compute(model.backend, graph, state.n_threads, model.compute_mtx)) {
             ggml_gallocr_free(galloc);
             ggml_free(ctx0);
             return false;
@@ -7254,9 +7359,7 @@ bool sam3_encode_image_from_preprocessed(sam3_state& state,
             }
         }
 
-        if (ggml_backend_is_cpu(model.backend))
-            ggml_backend_cpu_set_n_threads(model.backend, state.n_threads);
-        if (ggml_backend_graph_compute(model.backend, graph) != GGML_STATUS_SUCCESS) {
+        if (!sam3_graph_compute(model.backend, graph, state.n_threads, model.compute_mtx)) {
             ggml_gallocr_free(galloc);
             ggml_free(ctx0);
             return false;
@@ -7414,11 +7517,13 @@ bool sam3_encode_image_from_preprocessed(sam3_state& state,
     }
 
     struct ggml_tensor* neck_det_out[4] = {};
-    struct ggml_tensor* neck_trk_out[4];
+    struct ggml_tensor* neck_trk_out[4] = {};
     if (!model.hparams.visual_only) {
         sam3_build_neck_graph(ctx0, vit_out, model.neck_det, neck_det_out);
     }
-    sam3_build_neck_graph(ctx0, vit_out, model.neck_trk, neck_trk_out);
+    if (model.tracker_present) {
+        sam3_build_neck_graph(ctx0, vit_out, model.neck_trk, neck_trk_out);
+    }
 
     for (int i = 0; i < 4; ++i) {
         char name[64];
@@ -7427,9 +7532,11 @@ bool sam3_encode_image_from_preprocessed(sam3_state& state,
             ggml_set_name(neck_det_out[i], name);
             ggml_set_output(neck_det_out[i]);
         }
-        snprintf(name, sizeof(name), "neck_trk_%d", i);
-        ggml_set_name(neck_trk_out[i], name);
-        ggml_set_output(neck_trk_out[i]);
+        if (model.tracker_present) {
+            snprintf(name, sizeof(name), "neck_trk_%d", i);
+            ggml_set_name(neck_trk_out[i], name);
+            ggml_set_output(neck_trk_out[i]);
+        }
     }
 
     struct ggml_cgraph* graph = ggml_new_graph_custom(ctx0, 16384, false);
@@ -7437,7 +7544,9 @@ bool sam3_encode_image_from_preprocessed(sam3_state& state,
         if (!model.hparams.visual_only) {
             ggml_build_forward_expand(graph, neck_det_out[i]);
         }
-        ggml_build_forward_expand(graph, neck_trk_out[i]);
+        if (model.tracker_present) {
+            ggml_build_forward_expand(graph, neck_trk_out[i]);
+        }
     }
 
     auto* galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(model.backend));
@@ -7464,7 +7573,7 @@ bool sam3_encode_image_from_preprocessed(sam3_state& state,
     // Compute
     {
         auto t0 = std::chrono::high_resolution_clock::now();
-        if (!sam3_graph_compute(model.backend, graph, state.n_threads)) {
+        if (!sam3_graph_compute(model.backend, graph, state.n_threads, model.compute_mtx)) {
             ggml_gallocr_free(galloc);
             ggml_free(ctx0);
             return false;
@@ -7486,7 +7595,7 @@ bool sam3_encode_image_from_preprocessed(sam3_state& state,
 
     for (int i = 0; i < 4; ++i) {
         state.neck_det[i] = model.hparams.visual_only ? nullptr : neck_det_out[i];
-        state.neck_trk[i] = neck_trk_out[i];
+        state.neck_trk[i] = model.tracker_present ? neck_trk_out[i] : nullptr;
     }
 
     // Compute sinusoidal PEs
@@ -8955,7 +9064,7 @@ static struct ggml_tensor* sam3_pixel_decoder(
     auto* fpn1 = ggml_cont(ctx, ggml_permute(ctx, fpn_feats[1], 2, 0, 1, 3));  // [144, 144, D, B]
     prev = ggml_add(ctx, fpn1, prev);                                          // merged
     // Conv 3x3 on the MERGED result (not individual FPN feat)
-    prev = ggml_conv_2d_s1_ph(ctx, seg.up_conv_w[0], prev);
+    prev = sam3_conv_2d_s1_ph(ctx, seg.up_conv_w[0], prev);
     {
         auto* b3d = ggml_reshape_3d(ctx, seg.up_conv_b[0], 1, 1, seg.up_conv_b[0]->ne[0]);
         prev = ggml_add(ctx, prev, ggml_repeat(ctx, b3d, prev));
@@ -8976,7 +9085,7 @@ static struct ggml_tensor* sam3_pixel_decoder(
     auto* fpn0 = ggml_cont(ctx, ggml_permute(ctx, fpn_feats[0], 2, 0, 1, 3));  // [288, 288, D, B]
     prev = ggml_add(ctx, fpn0, prev);                                          // merged
     // Conv 3x3 on the MERGED result
-    prev = ggml_conv_2d_s1_ph(ctx, seg.up_conv_w[1], prev);
+    prev = sam3_conv_2d_s1_ph(ctx, seg.up_conv_w[1], prev);
     {
         auto* b3d = ggml_reshape_3d(ctx, seg.up_conv_b[1], 1, 1, seg.up_conv_b[1]->ne[0]);
         prev = ggml_add(ctx, prev, ggml_repeat(ctx, b3d, prev));
@@ -9581,6 +9690,23 @@ static void sam3_remove_sprinkles(uint8_t* mask, int w, int h, int area_threshol
     }
 }
 
+// Public post-processing: fill enclosed holes and remove small foreground
+// sprinkles from a binary mask. Pass 0 to disable a stage.
+void sam3_postprocess_mask(sam3_mask & mask, int min_area, int fill_hole_area) {
+    if (mask.data.empty() || mask.width <= 0 || mask.height <= 0) {
+        return;
+    }
+    if ((int) mask.data.size() < mask.width * mask.height) {
+        return;
+    }
+    if (fill_hole_area > 0) {
+        sam3_fill_holes(mask.data.data(), mask.width, mask.height, fill_hole_area);
+    }
+    if (min_area > 0) {
+        sam3_remove_sprinkles(mask.data.data(), mask.width, mask.height, min_area);
+    }
+}
+
 // Resolve overlapping masks: higher-scoring instances take priority.
 static void sam3_resolve_overlaps(std::vector<sam3_detection>& dets) {
     if (dets.size() <= 1) return;
@@ -9824,11 +9950,11 @@ sam3_result sam3_segment_pcs(sam3_state& state,
         }
         if (causal && causal->buffer) {
             std::vector<ggml_fp16_t> cm(L * L);
-            sam3_fill_causal_mask(cm.data(), L);
+            sam3_fill_causal_mask(cm.data(), L, token_ids.data());
             ggml_backend_tensor_set(causal, cm.data(), 0, L * L * sizeof(ggml_fp16_t));
         }
 
-        if (!sam3_graph_compute(model.backend, graph, state.n_threads)) {
+        if (!sam3_graph_compute(model.backend, graph, state.n_threads, model.compute_mtx)) {
             return result;
         }
         ggml_backend_tensor_get(out, text_feats_cpu.data(), 0, D * L * sizeof(float));
@@ -9878,7 +10004,7 @@ sam3_result sam3_segment_pcs(sam3_state& state,
             if (gi) ggml_backend_tensor_set(gi, geom_data.data(), 0, geom_data.size() * sizeof(float));
         }
 
-        if (!sam3_graph_compute(model.backend, graph, state.n_threads)) {
+        if (!sam3_graph_compute(model.backend, graph, state.n_threads, model.compute_mtx)) {
             return result;
         }
         ggml_backend_tensor_get(gr.geo_feats, geo_feats_cpu.data(), 0,
@@ -9933,7 +10059,7 @@ sam3_result sam3_segment_pcs(sam3_state& state,
         ggml_backend_tensor_set(prompt, combined_prompt_cpu.data(), 0, D * T * sizeof(float));
         ggml_backend_tensor_set(bias, combined_bias_cpu.data(), 0, T * sizeof(float));
 
-        if (!sam3_graph_compute(model.backend, graph, state.n_threads)) {
+        if (!sam3_graph_compute(model.backend, graph, state.n_threads, model.compute_mtx)) {
             return result;
         }
         ggml_backend_tensor_get(out, fenc_output_cpu.data(), 0, D * N_spatial * sizeof(float));
@@ -10018,7 +10144,7 @@ sam3_result sam3_segment_pcs(sam3_state& state,
             ggml_backend_tensor_set(rpbz, z.data(), 0, n * sizeof(float));
         }
 
-        if (!sam3_graph_compute(model.backend, graph, state.n_threads)) {
+        if (!sam3_graph_compute(model.backend, graph, state.n_threads, model.compute_mtx)) {
             return result;
         }
 
@@ -10112,7 +10238,7 @@ sam3_result sam3_segment_pcs(sam3_state& state,
         ggml_backend_tensor_set(txt, combined_prompt_cpu.data(), 0, D * T * sizeof(float));
         ggml_backend_tensor_set(tab, combined_bias_cpu.data(), 0, T * sizeof(float));
 
-        if (!sam3_graph_compute(model.backend, graph, state.n_threads)) {
+        if (!sam3_graph_compute(model.backend, graph, state.n_threads, model.compute_mtx)) {
             return result;
         }
         ggml_backend_tensor_get(out, all_masks.data(), 0, all_masks.size() * sizeof(float));
@@ -10594,13 +10720,13 @@ static sam3_dec_result sam3_build_sam_dec_graph(
         tok = ggml_cont(ctx, tok);  // [D, 1, 1]
 
         // MLP: 3 layers, 256→256→256→32, ReLU on first two
-        auto* hyper = sam3_mlp_forward(ctx, tok,
+        auto* hyper_out = sam3_mlp_forward(ctx, tok,
                                        dec.hyper_w[m], dec.hyper_b[m], 3);
         // hyper: [32, 1, 1]
 
         // Dot product: hyper^T @ up_flat → [1, 288*288, 1]
         // Use mul_mat: up_flat^T [288*288, 32] @ hyper [32, 1] → [288*288, 1, 1]
-        auto* mask = ggml_mul_mat(ctx, up_flat, hyper);  // [288*288, 1, 1]
+        auto* mask = ggml_mul_mat(ctx, up_flat, hyper_out);  // [288*288, 1, 1]
         mask_list[m] = mask;
     }
 
@@ -10660,6 +10786,11 @@ sam3_result sam3_segment_pvs(sam3_state& state,
     const int num_mask_tokens = hp.sam_n_multimask + 1;  // 4
     const int eff_img_size = sam3_eff_img_size(state, hp);
     sam3_result result;
+
+    if (!model.tracker_present) {
+        fprintf(stderr, "%s: ERROR: model has no tracker weights (detector-only)\n", __func__);
+        return result;
+    }
 
     // ── Validate ─────────────────────────────────────────────────────────
     if (!state.neck_trk[0]) {
@@ -10795,7 +10926,7 @@ sam3_result sam3_segment_pvs(sam3_state& state,
 #if SAM3_LOG_LEVEL >= 1
         auto t0 = std::chrono::high_resolution_clock::now();
 #endif
-        if (!sam3_graph_compute(model.backend, graph, state.n_threads)) {
+        if (!sam3_graph_compute(model.backend, graph, state.n_threads, model.compute_mtx)) {
             return result;
         }
 #if SAM3_LOG_LEVEL >= 1
@@ -10927,7 +11058,7 @@ static sam3_prop_output sam3_propagate_single(
     sam3_tracker& tracker, sam3_state& state, const sam3_model& model,
     const sam3_masklet& masklet,
     const std::vector<sam3_memory_slot>& mem_bank,
-    const std::vector<std::pair<int, struct ggml_tensor*>>& ptr_bank) {
+    const std::vector<std::pair<int, std::vector<float>>>& ptr_bank) {
     sam3_prop_output output = {};
     const auto& hp = model.hparams;
     const int D = hp.neck_dim, MD = hp.mem_out_dim;
@@ -10946,27 +11077,23 @@ static sam3_prop_output sam3_propagate_single(
     int n_sel = (int)sel.size();
     std::vector<std::vector<float>> slot_feats(n_sel), slot_pes(n_sel);
     std::vector<int> spatial_tpos(n_sel, 1);  // default t_pos=1 for non-cond
+    // The spatial PE is the same for every slot: sinusoidal over the feature
+    // grid, or (perceiver) zeros for the 1D latents + a 16x16 sinusoidal grid
+    // for the 2D latents. Build it once instead of storing a copy per slot.
+    sam3_ensure_tracker_pe_caches(tracker, hp, H);
+    std::vector<float> slot_pe;
+    if (use_perceiver) {
+        const int N_1d = hp.perceiver_n_latents_1d;
+        const int N_2d = hp.perceiver_n_latents_2d;
+        slot_pe.assign(MD * N_per_slot, 0.0f);
+        auto pe_2d = sam3_sinusoidal_pe_2d(16, 16, MD);
+        memcpy(slot_pe.data() + MD * N_1d, pe_2d.data(), MD * N_2d * sizeof(float));
+    } else {
+        slot_pe = tracker.cached_sinpe_64;
+    }
     for (int s = 0; s < n_sel; ++s) {
-        slot_feats[s].resize(MD * N_per_slot);
-        ggml_backend_tensor_get(mem_bank[sel[s]].spatial_feats,
-                                slot_feats[s].data(), 0, MD * N_per_slot * sizeof(float));
-        slot_pes[s].resize(MD * N_per_slot);
-        if (mem_bank[sel[s]].spatial_pe) {
-            ggml_backend_tensor_get(mem_bank[sel[s]].spatial_pe,
-                                    slot_pes[s].data(), 0, MD * N_per_slot * sizeof(float));
-        } else {
-            sam3_ensure_tracker_pe_caches(tracker, hp, H);
-            if (use_perceiver) {
-                // For perceiver: zeros for 1D tokens, sinusoidal for 2D tokens
-                const int N_1d = hp.perceiver_n_latents_1d;
-                const int N_2d = hp.perceiver_n_latents_2d;
-                memset(slot_pes[s].data(), 0, MD * N_1d * sizeof(float));
-                auto pe_2d = sam3_sinusoidal_pe_2d(16, 16, MD);
-                memcpy(slot_pes[s].data() + MD * N_1d, pe_2d.data(), MD * N_2d * sizeof(float));
-            } else {
-                slot_pes[s] = tracker.cached_sinpe_64;
-            }
-        }
+        slot_feats[s] = mem_bank[sel[s]].spatial_feats;
+        slot_pes[s] = slot_pe;
         spatial_tpos[s] = mem_bank[sel[s]].is_cond_frame ? 0 : (n_sel - s);
     }
 
@@ -10975,8 +11102,7 @@ static sam3_prop_output sam3_propagate_single(
     std::vector<int> ptr_tpos(P);
     int cur_frame = tracker.frame_index;
     for (int p = 0; p < P; ++p) {
-        obj_ptrs[p].resize(D);
-        ggml_backend_tensor_get(ptr_bank[p].second, obj_ptrs[p].data(), 0, D * sizeof(float));
+        obj_ptrs[p] = ptr_bank[p].second;
         // Use actual frame distance (matches Python: abs(frame_idx - t))
         ptr_tpos[p] = std::abs(cur_frame - ptr_bank[p].first);
         if (ptr_tpos[p] < 1) ptr_tpos[p] = 1;  // minimum distance of 1
@@ -11089,7 +11215,7 @@ static sam3_prop_output sam3_propagate_single(
     ggml_backend_tensor_set(dense_emb, state.dense_nomask_cache.data(), 0,
                             state.dense_nomask_cache.size() * sizeof(float));
 
-    if (!sam3_graph_compute(model.backend, graph, state.n_threads)) {
+    if (!sam3_graph_compute(model.backend, graph, state.n_threads, model.compute_mtx)) {
         return output;
     }
 
@@ -11176,35 +11302,9 @@ static std::vector<std::pair<int, int>> sam3_match_detections(
     return matches;
 }
 
-static void sam3_free_owned_buffer(sam3_tracker& tracker, ggml_backend_buffer_t buffer) {
-    if (!buffer) return;
-    auto& ob = tracker.owned_buffers;
-    for (auto it = ob.begin(); it != ob.end(); ++it) {
-        if (*it == buffer) {
-            ob.erase(it);
-            break;
-        }
-    }
-    ggml_backend_buffer_free(buffer);
-}
-
-static void sam3_free_memory_slot(sam3_tracker& tracker, const sam3_memory_slot& slot) {
-    if (slot.spatial_feats) sam3_free_owned_buffer(tracker, slot.spatial_feats->buffer);
-    if (slot.spatial_pe)    sam3_free_owned_buffer(tracker, slot.spatial_pe->buffer);
-}
-
 static void sam3_drop_instance(sam3_tracker& tracker, int inst_id) {
-    auto mb = tracker.mem_banks.find(inst_id);
-    if (mb != tracker.mem_banks.end()) {
-        for (const auto& slot : mb->second) sam3_free_memory_slot(tracker, slot);
-        tracker.mem_banks.erase(mb);
-    }
-    auto pb = tracker.ptr_banks.find(inst_id);
-    if (pb != tracker.ptr_banks.end()) {
-        for (const auto& entry : pb->second)
-            if (entry.second) sam3_free_owned_buffer(tracker, entry.second->buffer);
-        tracker.ptr_banks.erase(pb);
-    }
+    tracker.mem_banks.erase(inst_id);
+    tracker.ptr_banks.erase(inst_id);
 }
 
 static void sam3_update_tracker(sam3_tracker& tracker, int frame_idx) {
@@ -11263,14 +11363,14 @@ static bool sam3_encode_memory(
     auto* ds = mask_in;
     for (int s = 0; s < 4; ++s) {
         int out_ch = (int)model.mem_enc.ds_conv_w[s]->ne[3];
-        ds = ggml_conv_2d(ctx0, model.mem_enc.ds_conv_w[s], ds, 2, 2, 1, 1, 1, 1);
+        ds = sam3_conv_2d(ctx0, model.mem_enc.ds_conv_w[s], ds, 2, 2, 1, 1, 1, 1);
         ds = ggml_add(ctx0, ds, ggml_reshape_4d(ctx0, model.mem_enc.ds_conv_b[s], 1, 1, out_ch, 1));
         ds = ggml_cont(ctx0, ggml_permute(ctx0, ds, 1, 2, 0, 3));  // conv→internal (ne[0]=channel)
         ds = sam3_layer_norm_2d(ctx0, ds, model.mem_enc.ds_norm_w[s], model.mem_enc.ds_norm_b[s]);
         ds = ggml_gelu(ctx0, ds);
         ds = ggml_cont(ctx0, ggml_permute(ctx0, ds, 2, 0, 1, 3));  // internal→conv
     }
-    ds = ggml_conv_2d(ctx0, model.mem_enc.ds_conv_w[4], ds, 1, 1, 0, 0, 1, 1);
+    ds = sam3_conv_2d(ctx0, model.mem_enc.ds_conv_w[4], ds, 1, 1, 0, 0, 1, 1);
     ds = ggml_add(ctx0, ds, ggml_reshape_4d(ctx0, model.mem_enc.ds_conv_b[4], 1, 1, D, 1));
     ds = ggml_cont(ctx0, ggml_permute(ctx0, ds, 1, 2, 0, 3));  // conv→internal [D, ...]
 
@@ -11280,7 +11380,7 @@ static bool sam3_encode_memory(
     ggml_set_name(pix_in_raw, "mem_pix_feat");
     ggml_set_input(pix_in_raw);
     auto* pix_in = ggml_cont(ctx0, ggml_permute(ctx0, pix_in_raw, 2, 0, 1, 3));
-    auto* pix = ggml_conv_2d(ctx0, model.mem_enc.pix_proj_w, pix_in, 1, 1, 0, 0, 1, 1);
+    auto* pix = sam3_conv_2d(ctx0, model.mem_enc.pix_proj_w, pix_in, 1, 1, 0, 0, 1, 1);
     pix = ggml_add(ctx0, pix, ggml_reshape_4d(ctx0, model.mem_enc.pix_proj_b, 1, 1, D, 1));
     pix = ggml_cont(ctx0, ggml_permute(ctx0, pix, 1, 2, 0, 3));
 
@@ -11294,7 +11394,7 @@ static bool sam3_encode_memory(
                                      model.mem_enc.fuser_fc2_w[i], model.mem_enc.fuser_fc2_b[i],
                                      model.mem_enc.fuser_gamma[i]);
     auto* fused_out = ggml_cont(ctx0, ggml_permute(ctx0, fused, 2, 0, 1, 3));
-    auto* mo = ggml_conv_2d(ctx0, model.mem_enc.out_proj_w, fused_out, 1, 1, 0, 0, 1, 1);
+    auto* mo = sam3_conv_2d(ctx0, model.mem_enc.out_proj_w, fused_out, 1, 1, 0, 0, 1, 1);
     mo = ggml_add(ctx0, mo, ggml_reshape_4d(ctx0, model.mem_enc.out_proj_b, 1, 1, MD, 1));
     mo = ggml_cont(ctx0, ggml_permute(ctx0, mo, 1, 2, 0, 3));
     ggml_set_name(mo, "mem_out");
@@ -11313,7 +11413,7 @@ static bool sam3_encode_memory(
         ggml_backend_tensor_get(state.neck_trk[2], pix_data.data(), 0, D * H * H * sizeof(float));
         ggml_backend_tensor_set(pix_in_raw, pix_data.data(), 0, D * H * H * sizeof(float));
     }
-    if (!sam3_graph_compute(model.backend, g, state.n_threads)) {
+    if (!sam3_graph_compute(model.backend, g, state.n_threads, model.compute_mtx)) {
         return false;
     }
 
@@ -11328,44 +11428,22 @@ static bool sam3_encode_memory(
             md[i] += no_obj_emb[i % MD];
     }
 
-    if (!tracker.ctx) {
-        struct ggml_init_params tp = {ggml_tensor_overhead() * 4096, nullptr, true};
-        tracker.ctx = ggml_init(tp);
-    }
-
     // ── EdgeTAM perceiver: compress memory features before storage ───────
     if (hp.has_perceiver) {
         // Compute sinusoidal PE for memory features (needed as perceiver input)
         sam3_ensure_tracker_pe_caches(tracker, hp, H);
         const auto& mem_pos = tracker.cached_sinpe_64;
 
-        std::vector<float> perc_latents, perc_pos;
-        if (!edgetam_perceiver_forward(model, md, mem_pos, H, H,
-                                        perc_latents, perc_pos)) {
+        std::vector<float> perc_latents;
+        if (!edgetam_perceiver_forward(model, md, mem_pos, H, H, perc_latents)) {
             fprintf(stderr, "%s: perceiver forward failed\n", __func__);
             return false;
         }
 
         // Store perceiver output: [MD=64, N_perc] (N_1d + N_2d latents)
         const int N_perc = hp.perceiver_n_latents_1d + hp.perceiver_n_latents_2d;
-        auto* st = ggml_new_tensor_2d(tracker.ctx, GGML_TYPE_F32, MD, N_perc);
-        auto* sb = ggml_backend_alloc_buffer(model.backend, MD * N_perc * sizeof(float));
-        struct ggml_tallocr ta_perc = ggml_tallocr_new(sb);
-        ggml_tallocr_alloc(&ta_perc, st);
-        tracker.owned_buffers.push_back(sb);
-        ggml_backend_tensor_set(st, perc_latents.data(), 0, MD * N_perc * sizeof(float));
-
-        // Store perceiver PE: [MD=64, 512] (first 256 zeros, last 256 sinusoidal)
-        auto* spe = ggml_new_tensor_2d(tracker.ctx, GGML_TYPE_F32, MD, N_perc);
-        auto* speb = ggml_backend_alloc_buffer(model.backend, MD * N_perc * sizeof(float));
-        struct ggml_tallocr ta_perc2 = ggml_tallocr_new(speb);
-        ggml_tallocr_alloc(&ta_perc2, spe);
-        tracker.owned_buffers.push_back(speb);
-        ggml_backend_tensor_set(spe, perc_pos.data(), 0, MD * N_perc * sizeof(float));
-
         sam3_memory_slot slot;
-        slot.spatial_feats = st;
-        slot.spatial_pe = spe;
+        slot.spatial_feats = std::move(perc_latents);
         slot.frame_index = frame_idx;
         slot.is_cond_frame = is_cond;
         auto& bk = tracker.mem_banks[inst_id];
@@ -11374,41 +11452,19 @@ static bool sam3_encode_memory(
             bool removed = false;
             for (auto it = bk.begin(); it != bk.end(); ++it)
                 if (!it->is_cond_frame) {
-                    sam3_free_memory_slot(tracker, *it);
                     bk.erase(it);
                     removed = true;
                     break;
                 }
-            if (!removed) {
-                sam3_free_memory_slot(tracker, bk[1]);
-                bk.erase(bk.begin() + 1);
-            }
+            if (!removed) bk.erase(bk.begin() + 1);
         }
         return true;
     }
 
     // ── Standard path (SAM2/SAM3): store raw [MD, H, H] features ────────
     // Store spatial features
-    auto* st = ggml_new_tensor_4d(tracker.ctx, GGML_TYPE_F32, MD, H, H, 1);
-    auto* sb = ggml_backend_alloc_buffer(model.backend, MD * H * H * sizeof(float));
-    struct ggml_tallocr ta = ggml_tallocr_new(sb);
-    ggml_tallocr_alloc(&ta, st);
-    tracker.owned_buffers.push_back(sb);
-    ggml_backend_tensor_set(st, md.data(), 0, md.size() * sizeof(float));
-
-    // Compute and store sinusoidal spatial PE
-    sam3_ensure_tracker_pe_caches(tracker, hp, H);
-    const auto& pe_data = tracker.cached_sinpe_64;
-    auto* spe = ggml_new_tensor_4d(tracker.ctx, GGML_TYPE_F32, MD, H, H, 1);
-    auto* speb = ggml_backend_alloc_buffer(model.backend, MD * H * H * sizeof(float));
-    struct ggml_tallocr ta2 = ggml_tallocr_new(speb);
-    ggml_tallocr_alloc(&ta2, spe);
-    tracker.owned_buffers.push_back(speb);
-    ggml_backend_tensor_set(spe, pe_data.data(), 0, pe_data.size() * sizeof(float));
-
     sam3_memory_slot slot;
-    slot.spatial_feats = st;
-    slot.spatial_pe = spe;
+    slot.spatial_feats = std::move(md);
     slot.frame_index = frame_idx;
     slot.is_cond_frame = is_cond;
     auto& bk = tracker.mem_banks[inst_id];
@@ -11417,15 +11473,11 @@ static bool sam3_encode_memory(
         bool removed = false;
         for (auto it = bk.begin(); it != bk.end(); ++it)
             if (!it->is_cond_frame) {
-                sam3_free_memory_slot(tracker, *it);
                 bk.erase(it);
                 removed = true;
                 break;
             }
-        if (!removed) {
-            sam3_free_memory_slot(tracker, bk[1]);
-            bk.erase(bk.begin() + 1);
-        }
+        if (!removed) bk.erase(bk.begin() + 1);
     }
     return true;
 }
@@ -11434,22 +11486,9 @@ static void sam3_store_obj_ptr(
     sam3_tracker& tracker, const sam3_model& model,
     int inst_id, const float* pd, int frame_idx) {
     const int D = model.hparams.neck_dim;
-    if (!tracker.ctx) {
-        struct ggml_init_params tp = {ggml_tensor_overhead() * 4096, nullptr, true};
-        tracker.ctx = ggml_init(tp);
-    }
-    auto* pt = ggml_new_tensor_2d(tracker.ctx, GGML_TYPE_F32, D, 1);
-    auto* pb = ggml_backend_alloc_buffer(model.backend, D * sizeof(float));
-    struct ggml_tallocr ta = ggml_tallocr_new(pb);
-    ggml_tallocr_alloc(&ta, pt);
-    tracker.owned_buffers.push_back(pb);
-    ggml_backend_tensor_set(pt, pd, 0, D * sizeof(float));
     auto& bk = tracker.ptr_banks[inst_id];
-    bk.push_back({frame_idx, pt});
-    while ((int)bk.size() > model.hparams.max_obj_ptrs) {
-        sam3_free_owned_buffer(tracker, bk.front().second->buffer);
-        bk.erase(bk.begin());
-    }
+    bk.push_back({frame_idx, std::vector<float>(pd, pd + D)});
+    while ((int)bk.size() > model.hparams.max_obj_ptrs) bk.erase(bk.begin());
 }
 
 sam3_tracker_ptr sam3_create_tracker(const sam3_model& model,
@@ -11457,6 +11496,10 @@ sam3_tracker_ptr sam3_create_tracker(const sam3_model& model,
     if (model.hparams.is_sam2()) {
         fprintf(stderr, "%s: ERROR: text-prompted tracker not available for SAM2 "
                 "(use sam3_create_visual_tracker instead)\n", __func__);
+        return nullptr;
+    }
+    if (!model.tracker_present) {
+        fprintf(stderr, "%s: ERROR: model has no tracker weights (detector-only)\n", __func__);
         return nullptr;
     }
     sam3_tracker_ptr tracker(new sam3_tracker());
@@ -11574,6 +11617,10 @@ sam3_result sam3_track_frame(sam3_tracker& tracker, sam3_state& state,
     if (model.hparams.visual_only) {
         fprintf(stderr, "%s: ERROR: track_frame not available on visual-only model "
                 "(use sam3_propagate_frame instead)\n", __func__);
+        return sam3_result{};
+    }
+    if (!model.tracker_present) {
+        fprintf(stderr, "%s: ERROR: model has no tracker weights (detector-only)\n", __func__);
         return sam3_result{};
     }
 
@@ -11720,6 +11767,10 @@ bool sam3_refine_instance(sam3_tracker& tracker, sam3_state& state,
                           const sam3_model& model, int instance_id,
                           const std::vector<sam3_point>& pos_points,
                           const std::vector<sam3_point>& neg_points) {
+    if (!model.tracker_present) {
+        fprintf(stderr, "%s: ERROR: model has no tracker weights (detector-only)\n", __func__);
+        return false;
+    }
     const int D = model.hparams.neck_dim;
     sam3_masklet* tgt = nullptr;
     for (auto& ml : tracker.masklets)
@@ -11842,13 +11893,6 @@ void sam3_tracker_reset(sam3_tracker& tracker) {
     tracker.pending.clear();
     tracker.mem_banks.clear();
     tracker.ptr_banks.clear();
-    for (auto* b : tracker.owned_buffers)
-        if (b) ggml_backend_buffer_free(b);
-    tracker.owned_buffers.clear();
-    if (tracker.ctx) {
-        ggml_free(tracker.ctx);
-        tracker.ctx = nullptr;
-    }
     if (tracker.buffer) {
         ggml_backend_buffer_free(tracker.buffer);
         tracker.buffer = nullptr;
@@ -11924,44 +11968,201 @@ bool sam3_save_mask(const sam3_mask& mask, const std::string& path) {
                           mask.data.data(), mask.width) != 0;
 }
 
+// ── spawn a process from an argv array and read its stdout ────────────────
+// Video paths come from the network (upload filenames, URLs) and must never
+// be interpolated into a shell command line: no quoting scheme makes
+// $(...), backticks, or embedded quotes inert. These helpers spawn the
+// process directly with no shell in between, so any path — quotes, dollars,
+// spaces included — is passed verbatim as a single argv element.
+//   POSIX: pipe + posix_spawnp, stdout dup2'd to the pipe, stderr on
+//          /dev/null, read end fdopen'd.
+//   Windows: CreateProcess with a stdout pipe and standard MSVCRT argv
+//            quoting (only '"' and trailing '\' need escaping); the C
+//            runtime re-parses the string back into argv, cmd.exe is never
+//            involved.
+static FILE * sam3_spawn_read(const std::vector<std::string> & argv, sam3_pid_t & pid);
+
+static int sam3_spawn_close(FILE * fp, sam3_pid_t pid);
+
+#ifndef _WIN32
+static FILE * sam3_spawn_read(const std::vector<std::string> & argv, sam3_pid_t & pid) {
+    pid = 0;
+    int fds[2];
+    if (pipe(fds) != 0) {
+        return nullptr;
+    }
+
+    std::vector<char*> cargv;
+    cargv.reserve(argv.size() + 1);
+    for (const auto & a : argv) {
+        cargv.push_back(const_cast<char*>(a.c_str()));
+    }
+    cargv.push_back(nullptr);
+
+    int devnull = open("/dev/null", O_WRONLY);
+
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_addclose(&fa, fds[0]);
+    posix_spawn_file_actions_adddup2(&fa, fds[1], STDOUT_FILENO);
+    if (devnull >= 0) {
+        posix_spawn_file_actions_adddup2(&fa, devnull, STDERR_FILENO);
+        posix_spawn_file_actions_addclose(&fa, devnull);
+    }
+
+    if (posix_spawnp(&pid, cargv[0], &fa, nullptr, cargv.data(), environ) != 0) {
+        pid = 0;
+        close(fds[0]);
+        close(fds[1]);
+        if (devnull >= 0) close(devnull);
+        posix_spawn_file_actions_destroy(&fa);
+        return nullptr;
+    }
+
+    close(fds[1]);
+    if (devnull >= 0) close(devnull);
+    posix_spawn_file_actions_destroy(&fa);
+    return fdopen(fds[0], "r");
+}
+
+static int sam3_spawn_close(FILE * fp, sam3_pid_t pid) {
+    const int rc = fclose(fp);
+    if (pid > 0) {
+        int status = 0;
+        waitpid(pid, &status, 0);
+    }
+    return rc;
+}
+#else
+static std::string sam3_win_quote_arg(const std::string & a) {
+    // MSVCRT command-line quoting: backslashes are only special before a
+    // double quote or at the end of the argument (they would escape the
+    // closing quote), double quotes are escaped with a backslash.
+    std::string out = "\"";
+    size_t n_bs = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (a[i] == '\\') {
+            ++n_bs;
+            continue;
+        }
+        if (a[i] == '"') {
+            out.append(2 * n_bs + 1, '\\');
+            out += '"';
+        } else {
+            out.append(n_bs, '\\');
+            out += a[i];
+        }
+        n_bs = 0;
+    }
+    out.append(2 * n_bs, '\\');  // trailing backslashes before closing quote
+    out += '"';
+    return out;
+}
+
+static FILE * sam3_spawn_read(const std::vector<std::string> & argv, sam3_pid_t & pid) {
+    pid = 0;
+
+    std::string cmdline;
+    for (const auto & a : argv) {
+        if (!cmdline.empty()) cmdline += ' ';
+        cmdline += sam3_win_quote_arg(a);
+    }
+
+    SECURITY_ATTRIBUTES sa;
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = nullptr;
+    sa.bInheritHandle = TRUE;
+
+    HANDLE rd = nullptr, wr = nullptr;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) {
+        return nullptr;
+    }
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+
+    HANDLE devnull = CreateFileA("NUL", GENERIC_WRITE, 0, &sa, OPEN_EXISTING, 0, nullptr);
+
+    STARTUPINFOA si;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput  = GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdOutput = wr;
+    si.hStdError  = devnull != INVALID_HANDLE_VALUE ? devnull : wr;
+
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&pi, sizeof(pi));
+    if (!CreateProcessA(nullptr, &cmdline[0], nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi)) {
+        CloseHandle(rd);
+        CloseHandle(wr);
+        if (devnull != INVALID_HANDLE_VALUE) CloseHandle(devnull);
+        return nullptr;
+    }
+
+    CloseHandle(wr);
+    if (devnull != INVALID_HANDLE_VALUE) CloseHandle(devnull);
+    CloseHandle(pi.hThread);
+    pid = (sam3_pid_t)(intptr_t) pi.hProcess;
+
+    int fd = _open_osfhandle((intptr_t) rd, _O_RDONLY);
+    if (fd < 0) {
+        CloseHandle(rd);
+        return nullptr;
+    }
+    return _fdopen(fd, "rb");
+}
+
+static int sam3_spawn_close(FILE * fp, sam3_pid_t pid) {
+    const int rc = fclose(fp);
+    if (pid > 0) {
+        HANDLE h = (HANDLE)(intptr_t) pid;
+        WaitForSingleObject(h, INFINITE);
+        CloseHandle(h);
+    }
+    return rc;
+}
+#endif
+
 sam3_image sam3_decode_video_frame(const std::string& video_path, int frame_index) {
     sam3_image img;
 
-    // Use ffmpeg to extract a single frame as raw RGB (frame-accurate)
-    char cmd[1024];
-    snprintf(cmd, sizeof(cmd),
-             "ffmpeg -nostdin -loglevel error -i \"%s\" "
-             "-vf \"select=eq(n\\,%d)\" -fps_mode vfr -frames:v 1 "
-             "-f rawvideo -pix_fmt rgb24 pipe:1 2>%s",
-             video_path.c_str(), frame_index, SAM3_NULL_DEV);
+    // ffmpeg extracts a single frame as raw RGB (frame-accurate). The path is
+    // passed as argv without a shell: filenames from the network must never
+    // be interpolated into a command line.
+    char select_arg[64];
+    snprintf(select_arg, sizeof(select_arg), "select=eq(n\\,%d)", frame_index);
 
-    // First, get dimensions
-    char info_cmd[1024];
-    snprintf(info_cmd, sizeof(info_cmd),
-             "ffprobe -v error -select_streams v:0 "
-             "-show_entries stream=width,height -of csv=p=0 \"%s\" 2>%s",
-             video_path.c_str(), SAM3_NULL_DEV);
-    FILE* fp = popen(info_cmd, SAM3_POPEN_READ);
+    const std::vector<std::string> info_argv = {
+        "ffprobe", "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "stream=width,height", "-of", "csv=p=0",
+        video_path,
+    };
+    sam3_pid_t pid = 0;
+    FILE* fp = sam3_spawn_read(info_argv, pid);
     if (!fp) return img;
     int w = 0, h = 0;
     if (fscanf(fp, "%d,%d", &w, &h) != 2) {
-        pclose(fp);
+        sam3_spawn_close(fp, pid);
         return img;
     }
-    pclose(fp);
+    sam3_spawn_close(fp, pid);
 
     img.width = w;
     img.height = h;
     img.channels = 3;
     img.data.resize(w * h * 3);
 
-    fp = popen(cmd, SAM3_POPEN_READ);
+    const std::vector<std::string> frame_argv = {
+        "ffmpeg", "-nostdin", "-loglevel", "error", "-i", video_path,
+        "-vf", select_arg, "-frames:v", "1",
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+    };
+    fp = sam3_spawn_read(frame_argv, pid);
     if (!fp) {
         img.data.clear();
         return img;
     }
     size_t nread = fread(img.data.data(), 1, img.data.size(), fp);
-    pclose(fp);
+    sam3_spawn_close(fp, pid);
     if (nread != img.data.size()) {
         img.data.clear();
     }
@@ -11969,16 +12170,69 @@ sam3_image sam3_decode_video_frame(const std::string& video_path, int frame_inde
     return img;
 }
 
+struct sam3_video_decoder {
+    FILE * pipe = nullptr;
+    sam3_pid_t child_pid = 0;
+    int width  = 0;
+    int height = 0;
+    std::vector<uint8_t> buf;
+};
+
+sam3_video_decoder * sam3_video_decoder_open(const std::string& video_path, int width, int height) {
+    if (width <= 0 || height <= 0) return nullptr;
+
+    const std::vector<std::string> argv = {
+        "ffmpeg", "-nostdin", "-loglevel", "error", "-i", video_path,
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+    };
+    sam3_pid_t pid = 0;
+    FILE* fp = sam3_spawn_read(argv, pid);
+    if (!fp) return nullptr;
+
+    auto* dec = new sam3_video_decoder();
+    dec->pipe = fp;
+    dec->child_pid = pid;
+    dec->width = width;
+    dec->height = height;
+    dec->buf.resize(static_cast<size_t>(width) * height * 3);
+    return dec;
+}
+
+bool sam3_video_decoder_read(sam3_video_decoder* dec, sam3_image& frame) {
+    if (!dec || !dec->pipe) return false;
+
+    const size_t need = dec->buf.size();
+    size_t got = 0;
+    while (got < need) {
+        size_t n = fread(dec->buf.data() + got, 1, need - got, dec->pipe);
+        if (n == 0) break;  // EOF or read error
+        got += n;
+    }
+    if (got != need) return false;
+
+    frame.width = dec->width;
+    frame.height = dec->height;
+    frame.channels = 3;
+    frame.data = dec->buf;
+    return true;
+}
+
+void sam3_video_decoder_close(sam3_video_decoder* dec) {
+    if (!dec) return;
+    if (dec->pipe) sam3_spawn_close(dec->pipe, dec->child_pid);
+    delete dec;
+}
+
 sam3_video_info sam3_get_video_info(const std::string& video_path) {
     sam3_video_info info;
 
-    char cmd[1024];
-    snprintf(cmd, sizeof(cmd),
-             "ffprobe -v error -select_streams v:0 "
-             "-show_entries stream=width,height,r_frame_rate,nb_frames "
-             "-of csv=p=0 \"%s\" 2>%s",
-             video_path.c_str(), SAM3_NULL_DEV);
-    FILE* fp = popen(cmd, SAM3_POPEN_READ);
+    const std::vector<std::string> argv = {
+        "ffprobe", "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "stream=width,height,r_frame_rate,nb_frames",
+        "-of", "csv=p=0", video_path,
+    };
+    sam3_pid_t pid = 0;
+    FILE* fp = sam3_spawn_read(argv, pid);
     if (!fp) return info;
 
     int w = 0, h = 0, num = 0, den = 1, nf = 0;
@@ -11988,7 +12242,7 @@ sam3_video_info sam3_get_video_info(const std::string& video_path) {
         info.fps = (den > 0) ? static_cast<float>(num) / den : 0.0f;
         info.n_frames = nf;
     }
-    pclose(fp);
+    sam3_spawn_close(fp, pid);
     return info;
 }
 
@@ -12382,17 +12636,19 @@ bool sam3_test_dump_text_encoder(const sam3_model& model,
     }
 
     std::vector<ggml_fp16_t> mask_data(L * L);
-    sam3_fill_causal_mask(mask_data.data(), L);
+    sam3_fill_causal_mask(mask_data.data(), L, token_ids.data());
     ggml_backend_tensor_set(causal_mask, mask_data.data(), 0, L * L * sizeof(ggml_fp16_t));
 
-    sam3_graph_compute(model.backend, graph, n_threads);
+    sam3_graph_compute(model.backend, graph, n_threads, model.compute_mtx);
 
     bool ok = true;
     for (const auto& name : tensor_names) {
         auto* t = ggml_get_tensor(ctx0, name.c_str());
         if (!t) {
-            fprintf(stderr, "%s: tensor '%s' not found in graph\n", __func__, name.c_str());
-            ok = false;
+            // Debug-only tensors are wrapped in #ifndef NDEBUG: in Release
+            // builds they are absent from the graph. Skip them instead of
+            // failing the whole dump.
+            fprintf(stderr, "%s: tensor '%s' not found in graph (skipped)\n", __func__, name.c_str());
             continue;
         }
         if (!sam3_dump_tensor_to_path(t, name, output_dir + "/" + name)) {
@@ -12451,8 +12707,28 @@ bool sam3_test_dump_phase5(const sam3_model& model,
     auto* text_features_snap = ggml_cont(ctx0, ggml_reshape_2d(ctx0, text_features_2d, D, L));
     ggml_set_name(text_features_snap, "text_features_snap");
 
-    auto* img_feats = ggml_reshape_3d(ctx0, state.neck_det[2], D, H * H, 1);
-    auto* img_pe = ggml_reshape_3d(ctx0, state.neck_det_pe[2], D, H * H, 1);
+    // Copy the external encode-stage buffers into owned graph inputs. Views
+    // into state.neck_det[*] have liveness invisible to this graph's gallocr
+    // (the allocator may legally reuse their memory), so we materialize the
+    // data into fresh input tensors before the graph runs.
+    auto* img_feats = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, D, H * H, 1);
+    ggml_set_name(img_feats, "img_feats_input");
+    ggml_set_input(img_feats);
+
+    auto* img_pe = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, D, H * H, 1);
+    ggml_set_name(img_pe, "img_pe_input");
+    ggml_set_input(img_pe);
+
+    // The seg head also consumes neck_det[0]/[1] (288×288 and 144×144 FPN
+    // features) which live in the encode-stage pool — materialize them as
+    // graph inputs too (same liveness argument as img_feats above).
+    auto* fpn0_feats = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, D, H * 4, H * 4, 1);
+    ggml_set_name(fpn0_feats, "fpn0_feats_input");
+    ggml_set_input(fpn0_feats);
+
+    auto* fpn1_feats = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, D, H * 2, H * 2, 1);
+    ggml_set_name(fpn1_feats, "fpn1_feats_input");
+    ggml_set_input(fpn1_feats);
 
     auto* sine_dim_t = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, 64);
     ggml_set_name(sine_dim_t, "sine_dim_t");
@@ -12480,9 +12756,9 @@ bool sam3_test_dump_phase5(const sam3_model& model,
                                           sine_dim_t, rpb_coords, text_attn_bias, text_valid_mask);
 
     struct ggml_tensor* fpn_feats[3] = {
-        state.neck_det[0],
-        state.neck_det[1],
-        state.neck_det[2],
+        fpn0_feats,
+        fpn1_feats,
+        img_feats,
     };
 
     auto* obj_queries = ggml_view_3d(ctx0, ddec_out.queries, D, NQ, 1,
@@ -12598,7 +12874,7 @@ bool sam3_test_dump_phase5(const sam3_model& model,
     auto* causal_mask = ggml_get_tensor(ctx0, "causal_mask");
     if (causal_mask) {
         std::vector<ggml_fp16_t> mask_data(L * L);
-        sam3_fill_causal_mask(mask_data.data(), L);
+        sam3_fill_causal_mask(mask_data.data(), L, token_ids.data());
         ggml_backend_tensor_set(causal_mask, mask_data.data(), 0, L * L * sizeof(ggml_fp16_t));
     }
 
@@ -12654,7 +12930,24 @@ bool sam3_test_dump_phase5(const sam3_model& model,
         ggml_backend_tensor_set(text_attn_bias, attn_bias.data(), 0, L * sizeof(float));
     }
 
-    sam3_graph_compute(model.backend, graph, n_threads);
+    {
+        size_t n = (size_t)D * H * H;
+        std::vector<float> feats(n), pes(n);
+        ggml_backend_tensor_get(state.neck_det[2], feats.data(), 0, n * sizeof(float));
+        ggml_backend_tensor_get(state.neck_det_pe[2], pes.data(), 0, n * sizeof(float));
+        ggml_backend_tensor_set(img_feats, feats.data(), 0, n * sizeof(float));
+        ggml_backend_tensor_set(img_pe, pes.data(), 0, n * sizeof(float));
+
+        size_t n0 = (size_t)D * (H * 4) * (H * 4);
+        size_t n1 = (size_t)D * (H * 2) * (H * 2);
+        std::vector<float> f0(n0), f1(n1);
+        ggml_backend_tensor_get(state.neck_det[0], f0.data(), 0, n0 * sizeof(float));
+        ggml_backend_tensor_get(state.neck_det[1], f1.data(), 0, n1 * sizeof(float));
+        ggml_backend_tensor_set(fpn0_feats, f0.data(), 0, n0 * sizeof(float));
+        ggml_backend_tensor_set(fpn1_feats, f1.data(), 0, n1 * sizeof(float));
+    }
+
+    sam3_graph_compute(model.backend, graph, n_threads, model.compute_mtx);
 
     bool ok = true;
     for (const auto& item : direct_tensors) {
@@ -12665,8 +12958,10 @@ bool sam3_test_dump_phase5(const sam3_model& model,
     for (const auto& name : named_outputs) {
         auto* t = ggml_get_tensor(ctx0, name.c_str());
         if (!t) {
-            fprintf(stderr, "%s: tensor '%s' not found in graph\n", __func__, name.c_str());
-            ok = false;
+            // Debug-only tensors are wrapped in #ifndef NDEBUG: in Release
+            // builds they are absent from the graph. Skip them instead of
+            // failing the whole dump.
+            fprintf(stderr, "%s: tensor '%s' not found in graph (skipped)\n", __func__, name.c_str());
             continue;
         }
         if (!sam3_dump_tensor_to_path(t, name, output_dir + "/" + name)) {
@@ -12945,7 +13240,7 @@ bool sam3_test_dump_phase5_from_ref_inputs(const sam3_model& model,
         ggml_backend_tensor_set(text_attn_bias, attn_bias.data(), 0, L * sizeof(float));
     }
 
-    sam3_graph_compute(model.backend, graph, n_threads);
+    sam3_graph_compute(model.backend, graph, n_threads, model.compute_mtx);
 
     bool ok = true;
     for (const auto& item : direct_tensors) {
@@ -12956,8 +13251,10 @@ bool sam3_test_dump_phase5_from_ref_inputs(const sam3_model& model,
     for (const auto& name : named_outputs) {
         auto* t = ggml_get_tensor(ctx0, name.c_str());
         if (!t) {
-            fprintf(stderr, "%s: tensor '%s' not found in graph\n", __func__, name.c_str());
-            ok = false;
+            // Debug-only tensors are wrapped in #ifndef NDEBUG: in Release
+            // builds they are absent from the graph. Skip them instead of
+            // failing the whole dump.
+            fprintf(stderr, "%s: tensor '%s' not found in graph (skipped)\n", __func__, name.c_str());
             continue;
         }
         if (!sam3_dump_tensor_to_path(t, name, output_dir + "/" + name)) {
@@ -13103,15 +13400,17 @@ bool sam3_test_fenc_only(const sam3_model& model,
 
     // ── Compute ──
     fprintf(stderr, "%s: computing fenc graph (%d nodes)...\n", __func__, ggml_graph_n_nodes(graph));
-    sam3_graph_compute(model.backend, graph, n_threads);
+    sam3_graph_compute(model.backend, graph, n_threads, model.compute_mtx);
 
     // ── Dump outputs ──
     bool ok = true;
     for (const auto& name : output_names) {
         auto* t = ggml_get_tensor(ctx0, name.c_str());
         if (!t) {
-            fprintf(stderr, "%s: tensor '%s' not found\n", __func__, name.c_str());
-            ok = false;
+            // Debug-only tensors are wrapped in #ifndef NDEBUG: in Release
+            // builds they are absent from the graph. Skip them instead of
+            // failing the whole dump.
+            fprintf(stderr, "%s: tensor '%s' not found in graph (skipped)\n", __func__, name.c_str());
             continue;
         }
         if (!sam3_dump_tensor_to_path(t, name, output_dir + "/" + name)) {
@@ -13230,9 +13529,11 @@ static bool sam3_test_dump_phase6_impl(const sam3_model& model,
     for (const auto& name : named_outputs) {
         auto* t = ggml_get_tensor(ctx0, name.c_str());
         if (!t) {
-            fprintf(stderr, "%s: tensor '%s' not found in graph\n", __func__, name.c_str());
-            ggml_free(ctx0);
-            return false;
+            // Debug-only tensors are wrapped in #ifndef NDEBUG: in Release
+            // builds they are absent from the graph. Skip them instead of
+            // failing the whole dump.
+            fprintf(stderr, "%s: tensor '%s' not found in graph (skipped)\n", __func__, name.c_str());
+            continue;
         }
         ggml_set_output(t);
     }
@@ -13247,7 +13548,10 @@ static bool sam3_test_dump_phase6_impl(const sam3_model& model,
         ggml_build_forward_expand(graph, item.tensor);
     }
     for (const auto& name : named_outputs) {
-        ggml_build_forward_expand(graph, ggml_get_tensor(ctx0, name.c_str()));
+        auto* t = ggml_get_tensor(ctx0, name.c_str());
+        if (t) {
+            ggml_build_forward_expand(graph, t);
+        }
     }
 
     auto* galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(model.backend));
@@ -13310,7 +13614,7 @@ static bool sam3_test_dump_phase6_impl(const sam3_model& model,
                                 pe_cache_state.dense_nomask_cache.size() * sizeof(float));
     }
 
-    sam3_graph_compute(model.backend, graph, n_threads);
+    sam3_graph_compute(model.backend, graph, n_threads, model.compute_mtx);
 
     bool ok = true;
     for (const auto& item : direct_tensors) {
@@ -13321,8 +13625,10 @@ static bool sam3_test_dump_phase6_impl(const sam3_model& model,
     for (const auto& name : named_outputs) {
         auto* t = ggml_get_tensor(ctx0, name.c_str());
         if (!t) {
-            fprintf(stderr, "%s: tensor '%s' not found after compute\n", __func__, name.c_str());
-            ok = false;
+            // Debug-only tensors are wrapped in #ifndef NDEBUG: in Release
+            // builds they are absent from the graph. Skip them instead of
+            // failing the whole dump.
+            fprintf(stderr, "%s: tensor '%s' not found after compute (skipped)\n", __func__, name.c_str());
             continue;
         }
         if (!sam3_dump_tensor_to_path(t, name, output_dir + "/" + name)) {
@@ -13483,7 +13789,7 @@ bool sam3_test_dump_geom_enc(const sam3_model& model,
     }
 
     // Compute
-    sam3_graph_compute(model.backend, graph, n_threads);
+    sam3_graph_compute(model.backend, graph, n_threads, model.compute_mtx);
 
     // Dump outputs
     mkdir(output_dir.c_str(), 0755);
@@ -13567,7 +13873,7 @@ static bool sam3_test_dump_phase7_mem_slot_current(
     auto* ds = mask_in;
     for (int s = 0; s < 4; ++s) {
         int out_ch = (int)model.mem_enc.ds_conv_w[s]->ne[3];
-        ds = ggml_conv_2d(ctx0, model.mem_enc.ds_conv_w[s], ds, 2, 2, 1, 1, 1, 1);
+        ds = sam3_conv_2d(ctx0, model.mem_enc.ds_conv_w[s], ds, 2, 2, 1, 1, 1, 1);
         ds = ggml_add(ctx0, ds, ggml_reshape_4d(ctx0, model.mem_enc.ds_conv_b[s], 1, 1, out_ch, 1));
         ds = ggml_cont(ctx0, ggml_permute(ctx0, ds, 1, 2, 0, 3));  // conv→internal
         ds = sam3_layer_norm_2d(ctx0, ds, model.mem_enc.ds_norm_w[s], model.mem_enc.ds_norm_b[s]);
@@ -13575,13 +13881,13 @@ static bool sam3_test_dump_phase7_mem_slot_current(
         ds = ggml_cont(ctx0, ggml_permute(ctx0, ds, 2, 0, 1, 3));  // internal→conv
     }
     // Final 1×1 conv: channels → D=256
-    ds = ggml_conv_2d(ctx0, model.mem_enc.ds_conv_w[4], ds, 1, 1, 0, 0, 1, 1);
+    ds = sam3_conv_2d(ctx0, model.mem_enc.ds_conv_w[4], ds, 1, 1, 0, 0, 1, 1);
     ds = ggml_add(ctx0, ds, ggml_reshape_4d(ctx0, model.mem_enc.ds_conv_b[4], 1, 1, D, 1));
     ds = ggml_cont(ctx0, ggml_permute(ctx0, ds, 1, 2, 0, 3));  // conv→internal [D, ...]
 
     // ── Pixel feature projection ──
     auto* neck2_whcb = ggml_cont(ctx0, ggml_permute(ctx0, neck2, 2, 0, 1, 3));
-    auto* pix = ggml_conv_2d(ctx0, model.mem_enc.pix_proj_w, neck2_whcb, 1, 1, 0, 0, 1, 1);
+    auto* pix = sam3_conv_2d(ctx0, model.mem_enc.pix_proj_w, neck2_whcb, 1, 1, 0, 0, 1, 1);
     pix = ggml_add(ctx0, pix, ggml_reshape_4d(ctx0, model.mem_enc.pix_proj_b, 1, 1, D, 1));
     pix = ggml_cont(ctx0, ggml_permute(ctx0, pix, 1, 2, 0, 3));
     sam3_name_tensorf(pix, "phase7_mem%d_pix_proj", slot_idx);
@@ -13612,7 +13918,7 @@ static bool sam3_test_dump_phase7_mem_slot_current(
 
     // ── Output projection ──
     auto* h_whcb = ggml_cont(ctx0, ggml_permute(ctx0, h, 2, 0, 1, 3));
-    auto* mo = ggml_conv_2d(ctx0, model.mem_enc.out_proj_w, h_whcb, 1, 1, 0, 0, 1, 1);
+    auto* mo = sam3_conv_2d(ctx0, model.mem_enc.out_proj_w, h_whcb, 1, 1, 0, 0, 1, 1);
     mo = ggml_add(ctx0, mo, ggml_reshape_4d(ctx0, model.mem_enc.out_proj_b, 1, 1, MD, 1));
     mo = ggml_cont(ctx0, ggml_permute(ctx0, mo, 1, 2, 0, 3));
     sam3_name_tensorf(mo, "phase7_mem%d_output", slot_idx);
@@ -13642,7 +13948,7 @@ static bool sam3_test_dump_phase7_mem_slot_current(
     // Mask is in WHCB layout = row-major over (w, h): just upload flat
     ggml_backend_tensor_set(mask_in, m_interp.data(), 0, m_interp.size() * sizeof(float));
 
-    sam3_graph_compute(model.backend, graph, n_threads);
+    sam3_graph_compute(model.backend, graph, n_threads, model.compute_mtx);
 
     // Read output and apply no_obj_embed_spatial if occluded
     mem_out_data.resize(MD * H * H);
@@ -13939,7 +14245,7 @@ bool sam3_test_dump_phase7_from_ref_inputs(const sam3_model& model,
     ggml_backend_tensor_set(dense_emb, pe_cache_state.dense_nomask_cache.data(), 0,
                             pe_cache_state.dense_nomask_cache.size() * sizeof(float));
 
-    sam3_graph_compute(model.backend, graph, n_threads);
+    sam3_graph_compute(model.backend, graph, n_threads, model.compute_mtx);
 
     // Dump the mem_attn_input manually (it's now x = curr + 0.1*src_pos, not just curr)
     // The named tensor "phase7_mem_attn_input" is no longer in the graph since we
